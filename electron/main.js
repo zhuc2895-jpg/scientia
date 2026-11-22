@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createDaemonManager } from './runtime.js';
 import { openProductRepository } from './product-repository.js';
 import { createAppLifecycle } from './app-lifecycle.js';
-import { readRunManifest } from './run-recovery.js';
+import { cancelRunManifest, recoverRunManifest } from './run-recovery.js';
 import { captureSecretFromUser } from './native-secret-input.js';
 import { createImportAuthorizer } from './import-authorizer.js';
 import { resolveWorkspaceEntry } from './workspace-paths.js';
@@ -897,13 +897,123 @@ async function runAgent(payload, sender) {
     charterDraftMode: stageKey === 'scoping' && !approvedCharter,
     activeSources,
     projectSources,
+    projectContext: {
+      projectName: state.project?.name || null,
+      stageKey,
+      researchCharterVersion: approvedCharter?.version || null,
+      charterDraftMode: stageKey === 'scoping' && !approvedCharter,
+      activeSourceCount: activeSources.length,
+      projectSourceCount: projectSources.length,
+    },
   };
-  return runtimeManager.run(enrichedPayload, sender, researchWorkspace);
+  const runConfig = await getConfigStore().read().catch(() => ({}));
+  productRepository.createResearchRun({
+    runId: payload?.runId,
+    conversationId: payload?.conversationId,
+    manifestPath: null,
+    modelRouting: { provider: 'deepseek-official', model: runConfig.model || DEFAULT_MODEL, mode: payload?.mode || 'auto' },
+    promptVersion: null,
+    budget: { maxTokens: Number(runConfig.maxTokens) || DEFAULT_MAX_TOKENS },
+    projectContext: enrichedPayload.projectContext,
+    continuationOfRunId: payload?.continuationOfRunId || null,
+  });
+  try {
+    const result = await runtimeManager.run(enrichedPayload, sender, researchWorkspace);
+    if (productRepository.getResearchRun(payload.runId)?.status === 'queued') {
+      productRepository.transitionResearchRun({ runId: payload.runId, status: 'running' });
+    }
+    return result;
+  } catch (error) {
+    try {
+      productRepository.transitionResearchRun({
+        runId: payload.runId,
+        status: 'failed',
+        error: error.message || 'Unable to start the Research Run.',
+      });
+    } catch {
+      // Preserve the original startup error.
+    }
+    throw error;
+  }
 }
 
 async function cancelAgent(runId) {
   if (!runtimeManager) return { cancelled: false };
-  return runtimeManager.cancel(runId);
+  const result = await runtimeManager.cancel(runId);
+  const run = productRepository?.getResearchRun(runId);
+  if (run) {
+    const workspace = productRepository.getActiveResearchWorkspacePath();
+    if (workspace) {
+      await cancelRunManifest({
+        workspace,
+        conversationId: run.conversationId,
+        runId,
+        reason: 'Research Run cancelled by the user.',
+      }).catch((error) => {
+        if (error?.code !== 'ENOENT') console.error('[science-agent] Run Manifest cancellation failed:', error);
+      });
+    }
+    if (['running', 'queued', 'waiting-checkpoint'].includes(run.status)) {
+      productRepository.transitionResearchRun({ runId, status: 'cancelled', error: 'Cancelled by the user.' });
+    }
+  }
+  return result;
+}
+
+function persistRuntimeRunEvent(event) {
+  if (!productRepository || !event?.runId) return;
+  try {
+    if (event.type === 'ready') {
+      productRepository.transitionResearchRun({
+        runId: event.runId,
+        status: 'running',
+        manifestPath: event.research?.manifestPath || null,
+        modelRouting: event.research?.modelRouting,
+        promptVersion: event.research?.promptVersion,
+        budget: event.research?.budget,
+      });
+      return;
+    }
+    if (event.type === 'step') {
+      const run = productRepository.getResearchRun(event.runId);
+      if (!run) return;
+      productRepository.transitionResearchRun({
+        runId: event.runId,
+        status: run.status,
+        lastStep: event.label || null,
+      });
+      return;
+    }
+    if (event.type === 'checkpoint') {
+      productRepository.transitionResearchRun({
+        runId: event.runId,
+        status: 'waiting-checkpoint',
+        checkpoint: event.checkpoint || null,
+        usage: event.usage || null,
+        manifestPath: event.run?.manifestPath || null,
+      });
+      return;
+    }
+    const statusByEvent = {
+      result: 'completed',
+      cancelled: 'cancelled',
+      interrupted: 'interrupted',
+      error: 'failed',
+    };
+    const status = statusByEvent[event.type];
+    if (!status) return;
+    productRepository.transitionResearchRun({
+      runId: event.runId,
+      status,
+      usage: event.usage || null,
+      error: event.message || null,
+      lastStep: event.run?.lastStep || null,
+      manifestPath: event.run?.manifestPath || null,
+      budget: event.run?.budget,
+    });
+  } catch (error) {
+    console.error('[science-agent] Research Run persistence failed:', error);
+  }
 }
 
 function installIpc() {
@@ -1133,11 +1243,53 @@ function installIpc() {
     if (!projectWorkspace || pathKey(workspace) !== pathKey(projectWorkspace)) {
       throw new Error('只能从当前 Research Project 的 Research Workspace 恢复运行。');
     }
-    return readRunManifest({
+    const recovered = await recoverRunManifest({
       workspace,
       conversationId: payload?.conversationId,
       runId: payload?.runId,
     });
+    const existing = productRepository.getResearchRun(payload?.runId);
+    if (existing) {
+      productRepository.transitionResearchRun({
+        runId: payload.runId,
+        status: recovered.manifest.status,
+        manifestPath: recovered.manifestPath,
+        usage: recovered.manifest.usage || null,
+        error: recovered.manifest.error || null,
+      });
+    }
+    return recovered;
+  });
+  ipcMain.handle('research:terminate-run', async (_event, payload) => {
+    const workspace = normalizeWorkspace(payload?.workspace);
+    const projectWorkspace = productRepository.getActiveResearchWorkspacePath();
+    if (!projectWorkspace || pathKey(workspace) !== pathKey(projectWorkspace)) {
+      throw new Error('只能从当前 Research Project 的 Research Workspace 终止运行。');
+    }
+    const existing = productRepository.getResearchRun(payload?.runId);
+    let terminated;
+    try {
+      terminated = await cancelRunManifest({
+        workspace,
+        conversationId: payload?.conversationId,
+        runId: payload?.runId,
+        reason: 'User terminated the interrupted Research Run.',
+      });
+    } catch (error) {
+      if (error?.code !== 'ENOENT' || !existing) throw error;
+      terminated = {
+        manifest: { runId: payload.runId, status: 'cancelled', resolution: 'terminated' },
+        manifestPath: null,
+        missingManifest: true,
+      };
+    }
+    if (['interrupted', 'waiting-checkpoint'].includes(existing?.status)) {
+      productRepository.resolveInterruptedResearchRun({
+        runId: payload.runId,
+        resolution: 'terminated',
+      });
+    }
+    return terminated;
   });
   ipcMain.handle('app:runtime', async () => ({
     platform: process.platform,
@@ -1201,6 +1353,7 @@ if (!singleInstance) {
       configuredResearchWorkspace: config?.workspace || (configReadError ? '' : defaultWorkspace()),
       ensureResearchWorkspace,
     });
+    productRepository.recoverUnfinishedResearchRuns();
     runtimeManager = createDaemonManager({
       app,
       rootPath: ROOT,
@@ -1209,6 +1362,7 @@ if (!singleInstance) {
       pythonExecutable,
       readConfigFile: () => getConfigStore().read(),
       defaultMaxTokens: DEFAULT_MAX_TOKENS,
+      onRunEvent: persistRuntimeRunEvent,
     });
     installIpc();
     createWindow();

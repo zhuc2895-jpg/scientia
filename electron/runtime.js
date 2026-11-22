@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BrowserWindow } from 'electron';
@@ -13,6 +14,7 @@ export function createDaemonManager({
   pythonExecutable,
   readConfigFile,
   defaultMaxTokens,
+  onRunEvent = () => {},
 }) {
   let child = null;
   let ready = false;
@@ -22,6 +24,7 @@ export function createDaemonManager({
   let stdoutBuffer = '';
   let stderrBuffer = '';
   let readyWaiter = null;
+  let systemPromptVersion = null;
   let state = { state: 'unconfigured', activeRunId: null, pid: null };
   const runSenders = new Map();
   const runTimers = new Map();
@@ -73,6 +76,7 @@ export function createDaemonManager({
       broadcast({ type: 'log', message: line.slice(0, 1000) });
       return;
     }
+    if (message.runId) onRunEvent(message);
     if (message.type === 'ready') {
       ready = true;
       restartAttempt = 0;
@@ -96,7 +100,7 @@ export function createDaemonManager({
       console.error(`[science-agent] ${message.message || ''}`);
       return;
     }
-    if (message.type === 'result' || message.type === 'error' || message.type === 'cancelled') {
+    if (['result', 'checkpoint', 'error', 'cancelled'].includes(message.type)) {
       broadcast(message);
       if (message.runId) clearRun(message.runId);
       return;
@@ -142,6 +146,7 @@ export function createDaemonManager({
 
     const config = await readConfigFile();
     const systemPrompt = await fs.readFile(path.join(rootPath, 'science_agent', 'system_prompt.md'), 'utf8');
+    systemPromptVersion = `sha256:${createHash('sha256').update(systemPrompt, 'utf8').digest('hex')}`;
     const env = {
       ...process.env,
       PYTHONUTF8: '1',
@@ -206,9 +211,10 @@ export function createDaemonManager({
         error: detail || (code && code !== 0 ? `Daemon exited with code ${code}.` : ''),
       });
       for (const [runId, sender] of runSenders.entries()) {
+        onRunEvent({ type: 'interrupted', runId, message: detail || 'The local Science Agent daemon exited unexpectedly.' });
         if (!sender.isDestroyed()) {
           sender.send('agent:event', {
-            type: 'error',
+            type: 'interrupted',
             runId,
             message: detail || 'The local Science Agent daemon exited unexpectedly.',
           });
@@ -243,6 +249,7 @@ export function createDaemonManager({
     if (typeof boundWorkspace !== 'string' || !path.isAbsolute(boundWorkspace)) throw new Error('Research Workspace 绑定无效。');
     const workspace = path.resolve(boundWorkspace);
     await fs.mkdir(workspace, { recursive: true });
+    const maxTokens = Number(config.maxTokens) || defaultMaxTokens;
 
     const request = {
       runId,
@@ -251,7 +258,12 @@ export function createDaemonManager({
       workspace,
       dshHome: path.join(app.getPath('userData'), 'dsh-home'),
       patchPath: path.join(rootPath, 'science_agent', 'harness.patch.yml'),
-      maxTokens: Number(config.maxTokens) || defaultMaxTokens,
+      maxTokens,
+      budget: { maxTokens },
+      promptVersion: systemPromptVersion,
+      projectContext: payload.projectContext && typeof payload.projectContext === 'object'
+        ? payload.projectContext
+        : {},
       evidenceMode: payload.evidenceMode !== false,
       mode: typeof payload.mode === 'string' ? payload.mode : 'auto',
       projectId: typeof payload.projectId === 'string' ? payload.projectId : '',
@@ -271,6 +283,7 @@ export function createDaemonManager({
       if (!sender.isDestroyed()) {
         sender.send('agent:event', { type: 'error', runId, message: '研究任务超过 45 分钟，已停止。' });
       }
+      onRunEvent({ type: 'error', runId, message: '研究任务超过 45 分钟，已停止。' });
       clearRun(runId);
     }, 45 * 60 * 1000);
     runTimers.set(runId, timer);
@@ -301,6 +314,9 @@ export function createDaemonManager({
       return;
     }
     intentionalStop = true;
+    for (const runId of runSenders.keys()) {
+      onRunEvent({ type: 'interrupted', runId, message: 'Application stopped before the Research Run completed.' });
+    }
     const stopping = child;
     child = null;
     ready = false;

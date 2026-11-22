@@ -10,6 +10,7 @@ import {
   reconcileRunManifest,
   prepareConversationForNextRun,
   recoverInterruptedRuns,
+  terminateRecoveredRun,
 } from '../../app/conversation-state.js';
 
 test('restart recovery marks a running message needs-review and preserves its run association', () => {
@@ -52,7 +53,8 @@ test('restart recovery marks a running message needs-review and preserves its ru
   assert.equal(message.runId, 'research-run-1');
   assert.equal(recovered.activeRun.runId, 'research-run-1');
   assert.equal(recovered.activeRun.assistantId, 'assistant-message');
-  assert.equal(recovered.activeRun.status, 'running');
+  assert.equal(recovered.activeRun.status, 'interrupted');
+  assert.equal(recovered.activeRun.interruptedAt, '2026-11-17T00:20:00.000Z');
   assert.equal(recovered.activeRun.recoveryStatus, 'needs-review');
   assert.equal(recovered.activeRun.recoveredAt, '2026-11-17T00:20:00.000Z');
   assert.equal(recovered.activities.at(-1).label, '应用重启，研究运行需要复核后可继续');
@@ -219,6 +221,7 @@ test('continuation brief carries manifest context without asking to replay side 
   assert.match(prompt, /Searching literature/);
   assert.match(prompt, /Partial evidence summary/);
   assert.match(prompt, /Do not repeat completed tool actions/);
+  assert.match(prompt, /Never automatically replay file writes, installs, or external calls/);
 });
 
 test('a normal new run cannot replace an unresolved recovered run', () => {
@@ -274,4 +277,65 @@ test('conversation normalization materializes an explicit active source set', ()
     activeSourceIds: ['source-a', 'source-a', '', null, 'source-b'],
   });
   assert.deepEqual(normalized.activeSourceIds, ['source-a', 'source-b']);
+});
+
+test('terminating an interrupted run archives it as cancelled and frees the conversation', () => {
+  const conversation = {
+    id: 'conversation-terminated',
+    title: 'Terminate interrupted run',
+    messages: [{
+      id: 'assistant-terminated',
+      role: 'assistant',
+      content: 'Partial result',
+      status: 'needs-review',
+      runId: 'run-terminated',
+    }],
+    activeRun: {
+      runId: 'run-terminated',
+      assistantId: 'assistant-terminated',
+      status: 'interrupted',
+      recoveryStatus: 'needs-review',
+      manifestPath: '.science/runs/conversation-terminated/run-terminated/manifest.json',
+      manifest: { status: 'interrupted' },
+    },
+    activities: [],
+  };
+
+  const terminated = terminateRecoveredRun(conversation, {
+    terminatedAt: '2026-11-22T03:00:00.000Z',
+  });
+
+  assert.equal(terminated.activeRun, null);
+  assert.equal(terminated.messages[0].status, 'cancelled');
+  assert.equal(terminated.recoveredRuns[0].status, 'cancelled');
+  assert.equal(terminated.recoveredRuns[0].resolution, 'terminated');
+  assert.equal(terminated.recoveredRuns[0].finishedAt, '2026-11-22T03:00:00.000Z');
+  assert.equal(conversation.activeRun.status, 'interrupted');
+});
+
+test('restart recovery treats a waiting checkpoint as an interrupted unfinished run', () => {
+  const conversation = {
+    id: 'conversation-waiting',
+    title: 'Waiting checkpoint',
+    messages: [{
+      id: 'assistant-waiting',
+      role: 'assistant',
+      status: 'waiting-checkpoint',
+      runId: 'run-waiting',
+    }],
+    activeRun: {
+      runId: 'run-waiting',
+      assistantId: 'assistant-waiting',
+      status: 'waiting-checkpoint',
+    },
+    activities: [],
+  };
+
+  const recovered = recoverInterruptedRuns([conversation], {
+    recoveredAt: '2026-11-22T04:00:00.000Z',
+  }).conversations[0];
+
+  assert.equal(recovered.activeRun.status, 'interrupted');
+  assert.equal(recovered.activeRun.recoveryStatus, 'needs-review');
+  assert.equal(recovered.messages[0].status, 'needs-review');
 });

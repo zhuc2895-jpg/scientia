@@ -25,6 +25,7 @@ import {
   prepareConversationForNextRun,
   reconcileRunManifest,
   recoverInterruptedRuns,
+  terminateRecoveredRun,
   tryNormalizeConversation,
 } from './conversation-state.js';
 
@@ -945,10 +946,20 @@ function emptyAssistantMarkup(message) {
   if (message.status === 'cancelled') {
     return `<div class="message-cancelled">${escapeHTML(message.content || 'Research Run已停止。')}</div>`;
   }
+  if (message.status === 'waiting-checkpoint') {
+    const conversation = activeConversation();
+    const canTerminate = conversation?.activeRun?.assistantId === message.id;
+    return `<div class="message-needs-review"><strong>运行已暂停，等待 Checkpoint</strong><span>${escapeHTML(message.statusText || 'Research Run 正在等待用户决策。')}</span>${canTerminate ? '<div class="run-review-actions"><button type="button" class="terminate-run-button" data-terminate-run="true">终止该运行</button></div>' : ''}</div>${message.content ? `<div class="markdown">${renderMarkdown(message.content)}</div>` : ''}`;
+  }
   if (message.status === 'needs-review') {
     const conversation = activeConversation();
     const canContinue = conversation?.activeRun?.assistantId === message.id && canContinueRecoveredRun(conversation);
-    return `<div class="message-needs-review"><strong>运行已中断，需要复核</strong><span>${escapeHTML(message.statusText || '应用重启前的研究运行尚未完成。')}</span>${canContinue ? '<button type="button" class="continue-run-button" data-continue-run="true">复核并继续研究</button>' : ''}</div>${message.content ? `<div class="markdown">${renderMarkdown(message.content)}</div>` : ''}`;
+    const canTerminate = conversation?.activeRun?.assistantId === message.id
+      && ['interrupted', 'waiting-checkpoint'].includes(conversation.activeRun.status);
+    const controls = canContinue || canTerminate
+      ? `<div class="run-review-actions">${canContinue ? '<button type="button" class="continue-run-button" data-continue-run="true">复核并继续研究</button>' : ''}${canTerminate ? '<button type="button" class="terminate-run-button" data-terminate-run="true">终止该运行</button>' : ''}</div>`
+      : '';
+    return `<div class="message-needs-review"><strong>运行已中断，需要复核</strong><span>${escapeHTML(message.statusText || '应用重启前的研究运行尚未完成。')}</span>${controls}</div>${message.content ? `<div class="markdown">${renderMarkdown(message.content)}</div>` : ''}`;
   }
   return `<div class="markdown">${renderMarkdown(message.content || '任务已完成，但没有返回文本。')}</div>${artifactMarkup(message)}`;
 }
@@ -1506,6 +1517,64 @@ function failRun(event) {
   scrollMessagesToBottom();
 }
 
+async function interruptRun(event) {
+  if (!state.activeRun) return;
+  const run = state.activeRun;
+  const conversation = state.conversations.find((item) => item.id === run.conversationId);
+  const message = conversation?.messages.find((item) => item.id === run.assistantId);
+  const interruptedAt = nowISO();
+  if (conversation && message) {
+    message.status = 'needs-review';
+    message.statusText = '应用或本地运行服务中断，需要复核后可继续';
+    if (conversation.activeRun?.runId === run.runId) {
+      conversation.activeRun = {
+        ...conversation.activeRun,
+        status: 'interrupted',
+        recoveryStatus: 'needs-review',
+        interruptedAt,
+      };
+    }
+    conversation.updatedAt = interruptedAt;
+    conversation.activities = conversation.activities.map((activity) => ({ ...activity, status: 'done' }));
+    conversation.activities.push({
+      id: uid(),
+      label: 'Research Run 已中断，未自动重放任何操作',
+      status: 'done',
+      time: interruptedAt,
+    });
+  }
+  clearInterval(state.elapsedTimer);
+  state.activeRun = null;
+  if (conversation) void persistConversation(conversation);
+  renderAll();
+  showToast(event?.message || 'Research Run 已中断，可从当前记录继续或终止。', 6000);
+  if (!conversation || !state.config?.workspace) return;
+  try {
+    const recovery = await bridge.recoverRun({
+      workspace: state.config.workspace,
+      conversationId: conversation.id,
+      runId: run.runId,
+    });
+    if (recovery) {
+      const reconciled = reconcileRunManifest(conversation, recovery);
+      state.conversations = state.conversations.map((item) => item.id === reconciled.id ? reconciled : item);
+      await persistConversation(reconciled);
+      renderAll();
+    }
+  } catch (error) {
+    conversation.activeRun = {
+      ...(conversation.activeRun || {}),
+      runId: run.runId,
+      assistantId: run.assistantId,
+      status: 'interrupted',
+      recoveryStatus: 'needs-review',
+      manifestError: error.message || '无法读取 Run Manifest。',
+    };
+    await persistConversation(conversation);
+    renderAll();
+  }
+}
+
 function handleAgentEvent(event) {
   if (!event || event.type === 'log') return;
 
@@ -1516,6 +1585,7 @@ function handleAgentEvent(event) {
     return;
   }
   const run = state.activeRun;
+  if (!run) return;
   const conversation = state.conversations.find((item) => item.id === run.conversationId);
   const message = conversation?.messages.find((item) => item.id === run.assistantId);
 
@@ -1540,6 +1610,10 @@ function handleAgentEvent(event) {
     return;
   }
   if (event.type === 'ready') {
+    if (conversation?.activeRun?.runId === run.runId) {
+      conversation.activeRun.status = 'running';
+      conversation.activeRun.startedAt = conversation.activeRun.startedAt || nowISO();
+    }
     if (message) message.statusText = 'Harness 已连接，正在执行研究';
     const active = conversation?.activities.find((activity) => activity.status === 'active');
     if (active) active.label = 'Harness 工具循环正在执行';
@@ -1563,6 +1637,33 @@ function handleAgentEvent(event) {
     state.activeRun = null;
     if (conversation) void persistConversation(conversation);
     renderAll();
+    return;
+  }
+  if (event.type === 'checkpoint') {
+    if (conversation && message) {
+      message.status = 'waiting-checkpoint';
+      message.statusText = '研究已暂停，等待 Checkpoint 决策';
+      message.content = event.text || message.content || '';
+      message.usage = event.usage || message.usage || null;
+      message.manifestPath = event.run?.manifestPath || message.manifestPath || null;
+      if (conversation.activeRun?.runId === run.runId) {
+        conversation.activeRun.status = 'waiting-checkpoint';
+        conversation.activeRun.checkpoint = event.checkpoint || null;
+        conversation.activeRun.usage = event.usage || conversation.activeRun.usage || null;
+        conversation.activeRun.manifestPath = event.run?.manifestPath || conversation.activeRun.manifestPath || null;
+      }
+      conversation.updatedAt = nowISO();
+      conversation.activities = conversation.activities.map((activity) => ({ ...activity, status: 'done' }));
+      conversation.activities.push({ id: uid(), label: 'Research Run 已暂停，等待 Checkpoint', status: 'done', time: nowISO() });
+    }
+    clearInterval(state.elapsedTimer);
+    state.activeRun = null;
+    if (conversation) void persistConversation(conversation);
+    renderAll();
+    return;
+  }
+  if (event.type === 'interrupted') {
+    void interruptRun(event);
     return;
   }
   if (event.type === 'error') failRun(event);
@@ -1620,7 +1721,8 @@ async function sendResearchTask({ promptOverride = null, displayContent = null, 
     runId,
     assistantId,
     startedAt: createdAt,
-    status: 'running',
+    status: 'queued',
+    queuedAt: createdAt,
   };
 
   state.activeRun = {
@@ -1628,7 +1730,7 @@ async function sendResearchTask({ promptOverride = null, displayContent = null, 
     assistantId,
     conversationId: conversation.id,
     startedAt: Date.now(),
-    status: 'running',
+    status: 'queued',
   };
   state.pendingAttachments = [];
   if (promptOverride === null) {
@@ -1648,6 +1750,7 @@ async function sendResearchTask({ promptOverride = null, displayContent = null, 
       prompt: composeAgentPrompt(userContent, attachments),
       evidenceMode: state.evidenceMode,
       mode: researchMode,
+      continuationOfRunId,
     });
   } catch (error) {
     failRun({ message: error.message || '无法启动Research Run。' });
@@ -1668,6 +1771,30 @@ async function continueRecoveredRun(messageId) {
     displayContent: '复核上一轮已中断的研究进度，并从安全位置继续。',
     continuation: true,
   });
+}
+
+async function terminateInterruptedRun() {
+  const conversation = activeConversation();
+  const run = conversation?.activeRun;
+  if (!conversation || !run || !['interrupted', 'waiting-checkpoint'].includes(run.status)) {
+    showToast('没有可终止的已中断 Research Run。');
+    return;
+  }
+  if (!window.confirm('终止后不会自动重放任何未完成操作。已保存的研究记录仍会保留。是否继续？')) return;
+  try {
+    await bridge.terminateRun({
+      workspace: state.config?.workspace,
+      conversationId: conversation.id,
+      runId: run.runId,
+    });
+    const terminated = terminateRecoveredRun(conversation);
+    state.conversations = state.conversations.map((item) => item.id === terminated.id ? terminated : item);
+    await persistConversation(terminated);
+    renderAll();
+    showToast('已终止该 Research Run。', 4000);
+  } catch (error) {
+    showToast(error.message || '无法终止该 Research Run。', 6000);
+  }
 }
 
 async function stopResearchTask() {
@@ -2199,6 +2326,11 @@ function bindEvents() {
     if (continueRun) {
       const messageId = activeConversation()?.activeRun?.assistantId;
       if (messageId) await continueRecoveredRun(messageId);
+      return;
+    }
+    const terminateRun = event.target.closest('[data-terminate-run]');
+    if (terminateRun) {
+      await terminateInterruptedRun();
       return;
     }
     const openArtifact = event.target.closest('[data-open-artifact]');
@@ -2766,6 +2898,7 @@ function createPreviewBridge() {
       return { cancelled: true };
     },
     async recoverRun() { return null; },
+    async terminateRun() { return { manifest: { status: 'cancelled' }, manifestPath: null }; },
     onAgentEvent(callback) { listener = callback; return () => { listener = null; }; },
     async runtime() { return { platform: 'win32', version: 'preview', electron: 'preview', workspaceDefault: previewWorkspace, dshHome: 'preview' }; },
     async quitApp() { return true; },

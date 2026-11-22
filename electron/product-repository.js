@@ -5,6 +5,11 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { normalizeConversation } from '../app/conversation-state.js';
 import {
+  createResearchRunRecord,
+  isUnfinishedResearchRun,
+  transitionResearchRun as transitionResearchRunState,
+} from '../app/research-run.js';
+import {
   approveResearchCharter as approveCharterState,
   charterNeedsReapproval,
   createInitialResearchCharterState,
@@ -163,6 +168,31 @@ function deserializeConversation(row) {
   return normalizeConversation(parsed);
 }
 
+function deserializeResearchRun(row) {
+  const parsed = JSON.parse(row.payload_json);
+  return {
+    ...parsed,
+    runId: row.id,
+    projectId: row.project_id,
+    conversationId: row.conversation_id,
+    status: row.status,
+    continuationOfRunId: row.continuation_of_run_id || parsed.continuationOfRunId || null,
+    resolution: row.resolution || parsed.resolution || null,
+    updatedAt: row.updated_at,
+    finishedAt: row.finished_at || parsed.finishedAt || null,
+  };
+}
+
+function researchRunProjection(run) {
+  return {
+    status: run.status,
+    continuationOfRunId: run.continuationOfRunId || null,
+    resolution: run.resolution || null,
+    updatedAt: run.updatedAt,
+    finishedAt: run.finishedAt || null,
+  };
+}
+
 function normalizeProjectId(value) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) || value.length > 200) {
     throw new Error('Research Project ID 无效。');
@@ -238,6 +268,25 @@ export function openProductRepository({ databasePath }) {
       created_at TEXT NOT NULL,
       FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS research_runs (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      continuation_of_run_id TEXT,
+      resolution TEXT,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      finished_at TEXT,
+      FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+      FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS research_runs_conversation_created
+      ON research_runs(conversation_id, created_at ASC, id ASC);
+    CREATE INDEX IF NOT EXISTS research_runs_project_status
+      ON research_runs(project_id, status, updated_at DESC);
 
     CREATE TABLE IF NOT EXISTS sources (
       id TEXT PRIMARY KEY,
@@ -340,6 +389,35 @@ export function openProductRepository({ databasePath }) {
     SELECT id, payload_json FROM conversations WHERE project_id = ? ORDER BY updated_at DESC, id ASC
   `);
   const selectConversationById = database.prepare('SELECT payload_json, project_id FROM conversations WHERE id = ?');
+  const insertResearchRun = database.prepare(`
+    INSERT INTO research_runs (
+      id, project_id, conversation_id, status, continuation_of_run_id,
+      resolution, payload_json, created_at, updated_at, finished_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const selectResearchRunById = database.prepare(`
+    SELECT id, project_id, conversation_id, status, continuation_of_run_id,
+           resolution, payload_json, created_at, updated_at, finished_at
+    FROM research_runs WHERE id = ?
+  `);
+  const selectResearchRunsByProject = database.prepare(`
+    SELECT id, project_id, conversation_id, status, continuation_of_run_id,
+           resolution, payload_json, created_at, updated_at, finished_at
+    FROM research_runs WHERE project_id = ? ORDER BY created_at ASC, id ASC
+  `);
+  const selectResearchRunsByConversation = database.prepare(`
+    SELECT id, project_id, conversation_id, status, continuation_of_run_id,
+           resolution, payload_json, created_at, updated_at, finished_at
+    FROM research_runs
+    WHERE project_id = ? AND conversation_id = ?
+    ORDER BY created_at ASC, id ASC
+  `);
+  const updateResearchRun = database.prepare(`
+    UPDATE research_runs
+    SET status = ?, continuation_of_run_id = ?, resolution = ?, payload_json = ?,
+        updated_at = ?, finished_at = ?
+    WHERE id = ? AND project_id = ?
+  `);
   const insertProject = database.prepare(`
     INSERT INTO projects (id, name, workspace_path, workspace_kind, created_at, updated_at, archived_at)
     VALUES (?, ?, ?, ?, ?, ?, NULL)
@@ -578,6 +656,7 @@ export function openProductRepository({ databasePath }) {
       project: activeRow ? serializeProject(activeRow) : null,
       sources: activeRow ? selectSources.all(activeRow.id).map(deserializeSource) : [],
       conversations,
+      researchRuns: activeRow ? selectResearchRunsByProject.all(activeRow.id).map(deserializeResearchRun) : [],
       activeId,
       migrationComplete,
       requiresResearchWorkspaceBinding: !activeRow && Boolean(pendingBootstrapRow && !isBoundResearchProjectRow(pendingBootstrapRow)),
@@ -958,6 +1037,164 @@ export function openProductRepository({ databasePath }) {
     assertOpen();
     if (typeof id !== 'string' || !id) return null;
     return selectConversationById.get(id)?.project_id || null;
+  }
+
+  function getResearchRunRow(id, projectId) {
+    const row = selectResearchRunById.get(id);
+    return row && row.project_id === projectId ? row : null;
+  }
+
+  function persistResearchRunRecord(record, projectId) {
+    const projection = researchRunProjection(record);
+    const result = updateResearchRun.run(
+      projection.status,
+      projection.continuationOfRunId,
+      projection.resolution,
+      JSON.stringify(record),
+      projection.updatedAt,
+      projection.finishedAt,
+      record.runId,
+      projectId,
+    );
+    if (result.changes !== 1) throw new Error('无法更新不存在的 Research Run。');
+    return deserializeResearchRun(selectResearchRunById.get(record.runId));
+  }
+
+  function insertResearchRunRecord(record, projectId) {
+    insertResearchRun.run(
+      record.runId,
+      projectId,
+      record.conversationId,
+      record.status,
+      record.continuationOfRunId || null,
+      record.resolution || null,
+      JSON.stringify(record),
+      record.createdAt,
+      record.updatedAt,
+      record.finishedAt || null,
+    );
+    return deserializeResearchRun(selectResearchRunById.get(record.runId));
+  }
+
+  function createResearchRun(value = {}) {
+    assertOpen();
+    const project = assertActiveProject();
+    const conversationRow = selectConversationById.get(value.conversationId);
+    if (!conversationRow) throw new Error('无法为不存在的 Conversation 创建 Research Run。');
+    if (conversationRow.project_id !== project.id) throw new Error('Research Run 必须属于当前 Research Project。');
+    if (selectResearchRunById.get(value.runId)) throw new Error('Research Run ID 已存在。');
+    const activeRun = selectResearchRunsByProject.all(project.id)
+      .map(deserializeResearchRun)
+      .find((run) => isUnfinishedResearchRun(run.status));
+    if (activeRun) throw new Error('当前 Research Project 已有未完成的 Research Run。');
+
+    const record = createResearchRunRecord({ ...value, projectId: project.id });
+    if (!record.continuationOfRunId) return insertResearchRunRecord(record, project.id);
+
+    const priorRow = getResearchRunRow(record.continuationOfRunId, project.id);
+    if (!priorRow) throw new Error('无法继续不存在的 Research Run。');
+    const prior = deserializeResearchRun(priorRow);
+    if (prior.conversationId !== record.conversationId) throw new Error('只能继续同一 Conversation 中的 Research Run。');
+    if (prior.status !== 'interrupted') throw new Error('只有已中断的 Research Run 才能转入新的继续运行。');
+    const resolved = {
+      ...prior,
+      resolution: 'continued',
+      continuedByRunId: record.runId,
+      resolvedAt: record.createdAt,
+      updatedAt: record.createdAt,
+    };
+    database.exec('BEGIN IMMEDIATE');
+    try {
+      persistResearchRunRecord(resolved, project.id);
+      insertResearchRunRecord(record, project.id);
+      database.exec('COMMIT');
+    } catch (error) {
+      database.exec('ROLLBACK');
+      throw error;
+    }
+    return deserializeResearchRun(selectResearchRunById.get(record.runId));
+  }
+
+  function transitionResearchRunRecord({ runId, status, ...transition } = {}) {
+    assertOpen();
+    const project = assertActiveProject();
+    const row = getResearchRunRow(runId, project.id);
+    if (!row) throw new Error('无法更新不存在的 Research Run。');
+    const next = transitionResearchRunState(deserializeResearchRun(row), status, transition);
+    return persistResearchRunRecord(next, project.id);
+  }
+
+  function listResearchRuns({ conversationId = null } = {}) {
+    assertOpen();
+    const project = assertActiveProject();
+    if (conversationId !== null) {
+      const row = selectConversationById.get(conversationId);
+      if (!row || row.project_id !== project.id) throw new Error('只能读取当前 Research Project 中的 Research Run。');
+      return selectResearchRunsByConversation.all(project.id, conversationId).map(deserializeResearchRun);
+    }
+    return selectResearchRunsByProject.all(project.id).map(deserializeResearchRun);
+  }
+
+  function getResearchRun(runId) {
+    assertOpen();
+    const project = assertActiveProject();
+    const row = getResearchRunRow(runId, project.id);
+    return row ? deserializeResearchRun(row) : null;
+  }
+
+  function recoverUnfinishedResearchRuns({ recoveredAt = new Date().toISOString() } = {}) {
+    assertOpen();
+    const project = assertActiveProject();
+    const recovered = [];
+    for (const row of selectResearchRunsByProject.all(project.id)) {
+      const run = deserializeResearchRun(row);
+      if (!isUnfinishedResearchRun(run.status)) continue;
+      recovered.push(persistResearchRunRecord(
+        transitionResearchRunState(run, 'interrupted', {
+          at: recoveredAt,
+          metadata: { recoveryReason: 'application-restart' },
+        }),
+        project.id,
+      ));
+    }
+    return recovered;
+  }
+
+  function resolveInterruptedResearchRun({
+    runId,
+    resolution,
+    continuedByRunId = null,
+    resolvedAt = new Date().toISOString(),
+  } = {}) {
+    assertOpen();
+    const project = assertActiveProject();
+    const row = getResearchRunRow(runId, project.id);
+    if (!row) throw new Error('无法处理不存在的 Research Run。');
+    const run = deserializeResearchRun(row);
+    if (!['interrupted', 'waiting-checkpoint'].includes(run.status)) {
+      throw new Error('只能终止已中断或等待 Checkpoint 的 Research Run。');
+    }
+    if (resolution === 'continued') {
+      if (run.status !== 'interrupted') throw new Error('只有已中断的 Research Run 才能继续。');
+      if (typeof continuedByRunId !== 'string' || !continuedByRunId) throw new Error('继续运行 ID 无效。');
+      return persistResearchRunRecord({
+        ...run,
+        resolution: 'continued',
+        continuedByRunId,
+        resolvedAt,
+        updatedAt: resolvedAt,
+      }, project.id);
+    }
+    if (resolution !== 'terminated') throw new Error('Research Run 处理方式无效。');
+    const cancelled = transitionResearchRunState(run, 'cancelled', {
+      at: resolvedAt,
+      metadata: { resolution: 'terminated' },
+    });
+    return persistResearchRunRecord({
+      ...cancelled,
+      resolution: 'terminated',
+      resolvedAt,
+    }, project.id);
   }
 
   function normalizeConversationActiveSources(conversation, project) {
@@ -1424,6 +1661,12 @@ export function openProductRepository({ databasePath }) {
     createConversation,
     updateConversation: updateConversationRecord,
     deleteConversation: deleteConversationRecord,
+    createResearchRun,
+    transitionResearchRun: transitionResearchRunRecord,
+    listResearchRuns,
+    getResearchRun,
+    recoverUnfinishedResearchRuns,
+    resolveInterruptedResearchRun,
     migrateLegacyState,
     setActiveConversation,
     close,

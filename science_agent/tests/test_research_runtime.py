@@ -12,6 +12,7 @@ from science_agent.research_runtime import (
     extract_research_charter,
     finalize_research_run,
     prepare_research_run,
+    record_research_run_progress,
 )
 
 
@@ -707,6 +708,80 @@ class ResearchRuntimeTests(unittest.TestCase):
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "failed")
             self.assertIn("Active Source Set", manifest["error"])
+
+    def test_manifest_records_model_routing_prompt_version_budget_and_project_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            context = prepare_research_run(
+                workspace,
+                conversation_id="conversation-provenance",
+                run_id="run-provenance",
+                prompt="Create a traceable research run.",
+                model="deepseek-v4-pro",
+                mode="literature",
+                project_id="project-1",
+                stage_key="evidence",
+                prompt_version="sha256:system-prompt",
+                budget={"maxTokens": 32000},
+                project_context={"projectName": "Evidence Review"},
+            )
+            manifest_path = workspace / ".science" / "runs" / context["sessionKey"] / context["runKey"] / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(manifest["modelRouting"]["provider"], "deepseek-official")
+            self.assertEqual(manifest["modelRouting"]["model"], "deepseek-v4-pro")
+            self.assertEqual(manifest["modelRouting"]["profile"], "sdk-minimal")
+            self.assertEqual(manifest["promptVersion"], "sha256:system-prompt")
+            self.assertEqual(manifest["budget"]["maxTokens"], 32000)
+            self.assertEqual(manifest["projectContext"]["projectId"], "project-1")
+            self.assertEqual(manifest["projectContext"]["stageKey"], "evidence")
+            self.assertEqual(manifest["projectContext"]["projectName"], "Evidence Review")
+            self.assertEqual(manifest["statusHistory"][0]["status"], "running")
+
+            finalize_research_run(
+                workspace,
+                run_context=context,
+                result_text="Completed with a traceable answer. Limitation: one source.",
+                prompt="Create a traceable research run.",
+                usage={"prompt_tokens": 120, "completion_tokens": 30},
+            )
+            finished = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertIn("finishedAt", finished)
+            self.assertEqual(finished["budgetUse"]["maxTokens"], 32000)
+            self.assertEqual(finished["budgetUse"]["tokens"], 150)
+            self.assertEqual(finished["statusHistory"][-1]["status"], "completed")
+
+    def test_progress_updates_preserve_the_last_observable_step_for_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            context = prepare_research_run(
+                workspace,
+                conversation_id="conversation-progress",
+                run_id="run-progress",
+                prompt="Record progress.",
+                model="deepseek-v4-flash",
+            )
+
+            updated = record_research_run_progress(
+                workspace,
+                run_context=context,
+                last_step="tool/call · literature_search",
+            )
+            record_research_run_progress(
+                workspace,
+                run_context=context,
+                last_step="tool/result · literature_search",
+            )
+
+            self.assertEqual(updated["lastStep"], "tool/call · literature_search")
+            self.assertIn("lastStepAt", updated)
+            manifest_path = workspace / ".science" / "runs" / context["sessionKey"] / context["runKey"] / "manifest.json"
+            saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["lastStep"], "tool/result · literature_search")
+            self.assertEqual([step["label"] for step in saved["steps"]], [
+                "tool/call · literature_search",
+                "tool/result · literature_search",
+            ])
 
 
 if __name__ == "__main__":

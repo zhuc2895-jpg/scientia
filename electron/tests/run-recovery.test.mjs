@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { readRunManifest } from '../run-recovery.js';
+import {
+  cancelRunManifest,
+  readRunManifest,
+  recoverRunManifest,
+} from '../run-recovery.js';
 
 test('run recovery reads the manifest for the matching conversation and run', async (t) => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-recovery-'));
@@ -23,4 +28,66 @@ test('run recovery reads the manifest for the matching conversation and run', as
 
   assert.deepEqual(recovered.manifest, manifest);
   assert.equal(recovered.manifestPath, '.science/runs/conversation-1/run-1/manifest.json');
+});
+
+test('restart recovery marks an unfinished manifest interrupted without changing terminal runs', async (t) => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-recovery-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const runDirectory = path.join(workspace, '.science', 'runs', 'conversation-1', 'run-1');
+  mkdirSync(runDirectory, { recursive: true });
+  const manifestPath = path.join(runDirectory, 'manifest.json');
+  writeFileSync(manifestPath, JSON.stringify({
+    runId: 'run-1',
+    conversationId: 'conversation-1',
+    status: 'running',
+    startedAt: '2026-11-17T00:00:00.000Z',
+  }), 'utf8');
+
+  const recovered = await recoverRunManifest({
+    workspace,
+    conversationId: 'conversation-1',
+    runId: 'run-1',
+    recoveredAt: '2026-11-17T01:00:00.000Z',
+  });
+
+  assert.equal(recovered.manifest.status, 'interrupted');
+  assert.equal(recovered.manifest.interruptedAt, '2026-11-17T01:00:00.000Z');
+  const persisted = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert.equal(persisted.status, 'interrupted');
+
+  const second = await recoverRunManifest({
+    workspace,
+    conversationId: 'conversation-1',
+    runId: 'run-1',
+    recoveredAt: '2026-11-17T01:05:00.000Z',
+  });
+  assert.equal(second.manifest.status, 'interrupted');
+  assert.equal(second.manifest.interruptedAt, '2026-11-17T01:00:00.000Z');
+});
+
+test('terminating an interrupted run records a cancelled manifest', async (t) => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-recovery-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const runDirectory = path.join(workspace, '.science', 'runs', 'conversation-1', 'run-1');
+  mkdirSync(runDirectory, { recursive: true });
+  writeFileSync(path.join(runDirectory, 'manifest.json'), JSON.stringify({
+    runId: 'run-1',
+    conversationId: 'conversation-1',
+    status: 'interrupted',
+    startedAt: '2026-11-17T00:00:00.000Z',
+    budget: { maxTokens: 49152 },
+  }), 'utf8');
+
+  const result = await cancelRunManifest({
+    workspace,
+    conversationId: 'conversation-1',
+    runId: 'run-1',
+    cancelledAt: '2026-11-17T01:10:00.000Z',
+    reason: 'User terminated the interrupted run.',
+  });
+
+  assert.equal(result.manifest.status, 'cancelled');
+  assert.equal(result.manifest.finishedAt, '2026-11-17T01:10:00.000Z');
+  assert.equal(result.manifest.resolution, 'terminated');
+  assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: 0 });
 });

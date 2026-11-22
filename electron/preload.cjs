@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld('scienceAgent', {
   runAgent: (payload) => ipcRenderer.invoke('agent:run', payload),
   cancelAgent: (runId) => ipcRenderer.invoke('agent:cancel', runId),
   recoverRun: (payload) => ipcRenderer.invoke('research:recover-run', payload),
+  terminateRun: (payload) => ipcRenderer.invoke('research:terminate-run', payload),
   onAgentEvent: (callback) => subscribe('agent:event', callback),
   runtime: () => ipcRenderer.invoke('app:runtime'),
   quitApp: () => ipcRenderer.invoke('app:quit'),

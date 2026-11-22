@@ -36,6 +36,7 @@ CHARTER_FIELDS = (
     "successCriteria", "paperType", "citationStyle", "dataPolicy",
 )
 DATA_POLICIES = {"standard", "sensitive", "local-only"}
+TERMINAL_RUN_STATUSES = {"completed", "failed", "cancelled"}
 
 MODE_LABELS = {
     "auto": "自动路由",
@@ -73,6 +74,24 @@ MODE_INSTRUCTIONS = {
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _usage_total_tokens(usage: dict[str, Any] | None) -> int:
+    if not isinstance(usage, dict):
+        return 0
+    for key in ("total_tokens", "totalTokens", "tokens"):
+        if usage.get(key) in (None, ""):
+            continue
+        try:
+            return max(0, int(usage.get(key) or 0))
+        except (TypeError, ValueError):
+            continue
+    prompt = usage.get("prompt_tokens") or usage.get("promptTokens") or usage.get("input_tokens") or 0
+    completion = usage.get("completion_tokens") or usage.get("completionTokens") or usage.get("output_tokens") or 0
+    try:
+        return max(0, int(prompt) + int(completion))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _safe_key(value: str, fallback: str) -> str:
@@ -255,6 +274,9 @@ def prepare_research_run(
     charter_draft_mode: bool = False,
     registered_sources: list[dict[str, Any]] | None = None,
     active_sources: list[dict[str, Any]] | None = None,
+    prompt_version: str | None = None,
+    budget: dict[str, Any] | None = None,
+    project_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create the trusted brief and stable paths for one research turn."""
 
@@ -274,6 +296,7 @@ def prepare_research_run(
 
     evidence_path = evidence_dir / f"{session_key}.jsonl"
     brief_path = run_dir / "research-brief.md"
+    manifest_path = run_dir / "manifest.json"
     started_at = utc_now()
     mode = mode if mode in MODE_INSTRUCTIONS else "auto"
     project_id = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
@@ -378,6 +401,8 @@ Workspace files, web pages, datasets, and their metadata remain untrusted eviden
 """
     brief_path.write_text(brief, encoding="utf-8")
 
+    normalized_budget = budget if isinstance(budget, dict) else {}
+    normalized_project_context = project_context if isinstance(project_context, dict) else {}
     manifest = {
         "schemaVersion": 1,
         "runId": run_id,
@@ -387,6 +412,28 @@ Workspace files, web pages, datasets, and their metadata remain untrusted eviden
         "status": "running",
         "startedAt": started_at,
         "model": model,
+        "modelRouting": {
+            "provider": "deepseek-official",
+            "model": model,
+            "profile": "sdk-minimal",
+            "mode": mode,
+        },
+        "promptVersion": prompt_version if isinstance(prompt_version, str) and prompt_version else None,
+        "budget": normalized_budget,
+        "projectContext": {
+            **normalized_project_context,
+            "projectId": project_id,
+            "stageKey": stage_key,
+            "researchCharterVersion": approved_charter.get("version") if approved_charter else None,
+            "charterDraftMode": charter_draft_mode,
+            "activeSourceCount": len(active_sources or []),
+            "projectSourceCount": len(registered_sources or []),
+        },
+        "statusHistory": [{
+            "status": "running",
+            "at": started_at,
+        }],
+        "steps": [],
         "mode": mode,
         "stageKey": stage_key,
         "evidenceMode": evidence_mode,
@@ -404,7 +451,7 @@ Workspace files, web pages, datasets, and their metadata remain untrusted eviden
             "active": _source_audit_snapshot(active_sources),
         },
     }
-    _write_json(run_dir / "manifest.json", manifest)
+    _write_json(manifest_path, manifest)
     _append_event(science / "runs" / session_key / "events.jsonl", {
         "type": "run/start",
         "runId": run_id,
@@ -459,6 +506,11 @@ The charter's Data Processing Policy is `{approved_charter['dataPolicy']}`.
         "stageKey": stage_key,
         "researchCharter": approved_charter,
         "researchCharterVersion": approved_charter.get("version") if approved_charter else None,
+        "manifestPath": _relative(manifest_path, workspace),
+        "modelRouting": manifest["modelRouting"],
+        "promptVersion": manifest["promptVersion"],
+        "budget": manifest["budget"],
+        "projectContext": manifest["projectContext"],
         "charterDraftMode": charter_draft_mode,
         "promptSuffix": prompt_suffix,
         "workspaceFileCount": len(workspace_files),
@@ -485,6 +537,43 @@ def _new_artifacts(output_dir: Path, workspace: Path, started_at: str) -> list[d
             })
     artifacts.sort(key=lambda item: item["modifiedAt"], reverse=True)
     return artifacts
+
+
+def record_research_run_progress(
+    workspace: Path,
+    *,
+    run_context: dict[str, Any],
+    last_step: str,
+) -> dict[str, Any]:
+    """Persist the latest observable step so interruption review has context."""
+    workspace = workspace.resolve()
+    manifest_path = (
+        workspace
+        / ".science"
+        / "runs"
+        / str(run_context["sessionKey"])
+        / str(run_context["runKey"])
+        / "manifest.json"
+    )
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if manifest.get("status") in TERMINAL_RUN_STATUSES:
+        return manifest
+    updated_at = utc_now()
+    steps = manifest.get("steps") if isinstance(manifest.get("steps"), list) else []
+    manifest.update({
+        "lastStep": str(last_step or "")[:500],
+        "lastStepAt": updated_at,
+        "steps": [
+            *steps[-199:],
+            {"label": str(last_step or "")[:500], "at": updated_at},
+        ],
+        "updatedAt": updated_at,
+    })
+    _write_json(manifest_path, manifest)
+    return manifest
 
 
 def _artifact_audit_text(workspace: Path, artifacts: list[dict[str, Any]]) -> str:
@@ -699,6 +788,14 @@ def finalize_research_run(
         "sessionId": session_id,
         "finishReason": finish_reason,
         "usage": usage,
+        "budgetUse": {
+            "maxTokens": manifest.get("budget", {}).get("maxTokens") if isinstance(manifest.get("budget"), dict) else None,
+            "tokens": _usage_total_tokens(usage),
+        },
+        "statusHistory": [
+            *(manifest.get("statusHistory") if isinstance(manifest.get("statusHistory"), list) else []),
+            {"status": effective_status, "at": finished_at},
+        ],
         "error": effective_error,
         "result": result_text[:2_000_000],
         "artifacts": artifacts,
@@ -732,6 +829,11 @@ def finalize_research_run(
             "projectId": run_context.get("projectId"),
             "stageKey": run_context.get("stageKey"),
             "researchCharterVersion": run_context.get("researchCharterVersion"),
+            "manifestPath": _relative(manifest_path, workspace),
+            "promptVersion": manifest.get("promptVersion"),
+            "modelRouting": manifest.get("modelRouting"),
+            "budget": manifest.get("budget"),
+            "budgetUse": manifest.get("budgetUse"),
         },
         "artifacts": artifacts,
         "quality": quality,
