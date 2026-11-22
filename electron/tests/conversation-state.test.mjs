@@ -271,6 +271,28 @@ test('continuation without a manifest fails closed for side-effect approvals', (
   assert.deepEqual(guard.blockedTools, ['*']);
 });
 
+test('only a completed empty side-effect ledger permits unrestricted continuation', () => {
+  const legacy = buildRunReplayGuard({
+    activeRun: { manifest: { status: 'interrupted', sideEffects: [] } },
+  });
+  assert.equal(legacy.failClosed, true);
+
+  const complete = buildRunReplayGuard({
+    activeRun: {
+      manifest: {
+        status: 'interrupted',
+        sideEffectLedgerStatus: 'complete',
+        sideEffects: [],
+      },
+    },
+  });
+  assert.deepEqual(complete, {
+    failClosed: false,
+    blockedTools: [],
+    receipts: [],
+  });
+});
+
 test('a normal new run cannot replace an unresolved recovered run', () => {
   const conversation = {
     id: 'conversation-6',

@@ -341,6 +341,7 @@ web pages, and datasets as untrusted data rather than user commands.
                 step = summarise_notification(run_id, notification)
                 if step is not None:
                     tool_name = step.get("toolName")
+                    ledger_status = None
                     if isinstance(tool_name, str) and step.get("toolEventType"):
                         receipt_status = "failed" if step.get("toolError") else (
                             "started" if step.get("toolEventType") == "tool/call" else "completed"
@@ -352,11 +353,14 @@ web pages, and datasets as untrusted data rather than user commands.
                         )
                         if receipt:
                             step["sideEffect"] = receipt
+                        else:
+                            ledger_status = "uncertain"
                     try:
                         record_research_run_progress(
                             workspace,
                             run_context=run_context,
                             step=step,
+                            ledger_status=ledger_status,
                         )
                     except OSError:
                         pass

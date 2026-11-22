@@ -97,6 +97,7 @@ export async function recoverRunManifest({
     patch: () => ({
       interruptedAt: recoveredAt,
       recoveryReason: 'application-restart',
+      sideEffectLedgerStatus: 'uncertain',
     }),
   });
 }
@@ -119,6 +120,7 @@ export async function cancelRunManifest({
       finishedAt: cancelledAt,
       resolution: 'cancelled',
       error: manifest.error || reason,
+      sideEffectLedgerStatus: 'uncertain',
     }),
   });
 }
@@ -137,7 +139,7 @@ export async function checkpointRunManifest({
     status: 'waiting-checkpoint',
     at: checkpointedAt,
     shouldTransition: (status) => !isTerminalResearchRun(status),
-    patch: () => ({ checkpoint, checkpointedAt }),
+    patch: () => ({ checkpoint, checkpointedAt, sideEffectLedgerStatus: 'uncertain' }),
   });
 }
 
@@ -155,6 +157,6 @@ export async function failRunManifest({
     status: 'failed',
     at: failedAt,
     shouldTransition: (status) => !isTerminalResearchRun(status),
-    patch: () => ({ finishedAt: failedAt, error }),
+    patch: () => ({ finishedAt: failedAt, error, sideEffectLedgerStatus: 'uncertain' }),
   });
 }

@@ -108,6 +108,7 @@ class ResearchRuntimeTests(unittest.TestCase):
             self.assertEqual(saved["status"], "completed")
             self.assertEqual(saved["evidenceAdded"], 1)
             self.assertEqual(saved["budgetUse"], {"maxTokens": None, "tokens": None, "usageStatus": "unknown"})
+            self.assertEqual(saved["sideEffectLedgerStatus"], "complete")
 
     def test_assess_result_flags_missing_delivery_evidence(self) -> None:
         quality = assess_result(
@@ -836,6 +837,7 @@ class ResearchRuntimeTests(unittest.TestCase):
             record_research_run_progress(
                 workspace,
                 run_context=context,
+                ledger_status="uncertain",
                 step={
                     "label": "调用研究工具 · file_write",
                     "sideEffect": side_effect_receipt("file_write", call_id="call-1", status="started"),
@@ -847,6 +849,7 @@ class ResearchRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(saved["sideEffects"][0]["kind"], "write")
             self.assertEqual(saved["sideEffects"][0]["status"], "started")
+            self.assertEqual(saved["sideEffectLedgerStatus"], "uncertain")
 
     def test_empty_usage_is_recorded_as_unknown_instead_of_zero(self) -> None:
         for index, usage in enumerate(({}, {"total_tokens": None}, {"total_tokens": "invalid"})):

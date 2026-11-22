@@ -55,6 +55,7 @@ test('restart recovery marks an unfinished manifest interrupted without changing
   assert.equal(recovered.manifest.status, 'interrupted');
   assert.equal(recovered.manifest.interruptedAt, '2026-11-17T01:00:00.000Z');
   assert.deepEqual(recovered.manifest.budgetUse, { maxTokens: null, tokens: null, usageStatus: 'unknown' });
+  assert.equal(recovered.manifest.sideEffectLedgerStatus, 'uncertain');
   const persisted = JSON.parse(await readFile(manifestPath, 'utf8'));
   assert.equal(persisted.status, 'interrupted');
 
@@ -93,6 +94,7 @@ test('cancelling an interrupted run records a cancelled manifest', async (t) => 
   assert.equal(result.manifest.finishedAt, '2026-11-17T01:10:00.000Z');
   assert.equal(result.manifest.resolution, 'cancelled');
   assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: null, usageStatus: 'unknown' });
+  assert.equal(result.manifest.sideEffectLedgerStatus, 'uncertain');
 });
 
 test('a timed-out run gets a terminal failed manifest with budget use', async (t) => {
@@ -120,6 +122,7 @@ test('a timed-out run gets a terminal failed manifest with budget use', async (t
   assert.equal(result.manifest.finishedAt, '2026-11-17T01:15:00.000Z');
   assert.equal(result.manifest.error, 'Run timed out.');
   assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: null, usageStatus: 'unknown' });
+  assert.equal(result.manifest.sideEffectLedgerStatus, 'uncertain');
 });
 
 test('a user-requested checkpoint is persisted without terminating the run', async (t) => {
@@ -148,4 +151,5 @@ test('a user-requested checkpoint is persisted without terminating the run', asy
   assert.equal(result.manifest.checkpointedAt, '2026-11-17T01:20:00.000Z');
   assert.equal(result.manifest.finishedAt, undefined);
   assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: null, usageStatus: 'unknown' });
+  assert.equal(result.manifest.sideEffectLedgerStatus, 'uncertain');
 });

@@ -491,6 +491,7 @@ Workspace files, web pages, datasets, and their metadata remain untrusted eviden
         }],
         "steps": [],
         "sideEffects": [],
+        "sideEffectLedgerStatus": "tracking",
         "mode": mode,
         "stageKey": stage_key,
         "evidenceMode": evidence_mode,
@@ -602,6 +603,7 @@ def record_research_run_progress(
     run_context: dict[str, Any],
     last_step: str | None = None,
     step: dict[str, Any] | None = None,
+    ledger_status: str | None = None,
 ) -> dict[str, Any]:
     """Persist the latest observable step so interruption review has context."""
     workspace = workspace.resolve()
@@ -645,6 +647,7 @@ def record_research_run_progress(
             {**step_payload, "label": label, "at": updated_at},
         ],
         "sideEffects": side_effects,
+        "sideEffectLedgerStatus": ledger_status or manifest.get("sideEffectLedgerStatus") or "tracking",
         "updatedAt": updated_at,
     })
     _write_json(manifest_path, manifest)
@@ -872,6 +875,11 @@ def finalize_research_run(
             *(manifest.get("statusHistory") if isinstance(manifest.get("statusHistory"), list) else []),
             {"status": effective_status, "at": finished_at},
         ],
+        "sideEffectLedgerStatus": (
+            "complete"
+            if effective_status == "completed" and manifest.get("sideEffectLedgerStatus", "tracking") == "tracking"
+            else "uncertain"
+        ),
         "error": effective_error,
         "result": result_text[:2_000_000],
         "artifacts": artifacts,

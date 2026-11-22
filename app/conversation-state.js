@@ -313,7 +313,7 @@ export function buildRunReplayGuard(conversation) {
   const receipts = Array.isArray(manifest?.sideEffects)
     ? manifest.sideEffects.map((effect) => ({ ...effect }))
     : [];
-  const failClosed = !manifest || receipts.some((effect) => effect.status !== 'failed');
+  const failClosed = !manifest || manifest.sideEffectLedgerStatus !== 'complete' || receipts.length > 0;
   const blockedTools = failClosed ? ['*'] : [...new Set(receipts
     .filter((effect) => effect.status !== 'failed')
     .map((effect) => effect.toolName)
