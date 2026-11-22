@@ -314,11 +314,7 @@ export function buildRunReplayGuard(conversation) {
     ? manifest.sideEffects.map((effect) => ({ ...effect }))
     : [];
   const failClosed = !manifest || manifest.sideEffectLedgerStatus !== 'complete' || receipts.length > 0;
-  const blockedTools = failClosed ? ['*'] : [...new Set(receipts
-    .filter((effect) => effect.status !== 'failed')
-    .map((effect) => effect.toolName)
-    .filter((toolName) => typeof toolName === 'string' && toolName.trim()))];
-  return { failClosed, blockedTools, receipts };
+  return { failClosed, blockedTools: failClosed ? ['*'] : [], receipts };
 }
 
 export function canContinueRecoveredRun(conversation) {
