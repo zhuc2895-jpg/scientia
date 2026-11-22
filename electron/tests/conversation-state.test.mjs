@@ -6,6 +6,7 @@ import {
   buildRunContinuationPrompt,
   canContinueRecoveredRun,
   conversationSnapshot,
+  markRunInterrupted,
   normalizeConversation,
   reconcileRunManifest,
   prepareConversationForNextRun,
@@ -338,4 +339,23 @@ test('restart recovery treats a waiting checkpoint as an interrupted unfinished 
   assert.equal(recovered.activeRun.status, 'interrupted');
   assert.equal(recovered.activeRun.recoveryStatus, 'needs-review');
   assert.equal(recovered.messages[0].status, 'needs-review');
+});
+
+test('marking a live run interrupted preserves its identity and recovery controls', () => {
+  const conversation = {
+    id: 'conversation-live-interrupt',
+    messages: [{ id: 'assistant-live', role: 'assistant', status: 'running', runId: 'run-live' }],
+    activeRun: { runId: 'run-live', assistantId: 'assistant-live', status: 'running' },
+    activities: [{ id: 'active-step', label: 'Searching', status: 'active' }],
+  };
+
+  const interrupted = markRunInterrupted(conversation, {
+    interruptedAt: '2026-11-22T05:00:00.000Z',
+  });
+
+  assert.equal(interrupted.activeRun.runId, 'run-live');
+  assert.equal(interrupted.activeRun.status, 'interrupted');
+  assert.equal(interrupted.activeRun.recoveryStatus, 'needs-review');
+  assert.equal(interrupted.messages[0].status, 'needs-review');
+  assert.equal(interrupted.activities[0].status, 'done');
 });

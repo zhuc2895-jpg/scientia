@@ -95,6 +95,36 @@ export function recoverInterruptedRuns(conversations, { recoveredAt = new Date()
   };
 }
 
+export function markRunInterrupted(conversation, {
+  interruptedAt = new Date().toISOString(),
+  statusText = 'Research Run 已中断，需要复核后可继续',
+} = {}) {
+  const interrupted = normalizeConversation(conversation);
+  if (!interrupted.activeRun) throw new Error('当前会话没有可中断的 Research Run。');
+  const message = interrupted.messages.find((item) => item.id === interrupted.activeRun.assistantId);
+  interrupted.activeRun = {
+    ...interrupted.activeRun,
+    status: 'interrupted',
+    recoveryStatus: 'needs-review',
+    interruptedAt,
+  };
+  if (message) {
+    message.status = 'needs-review';
+    message.statusText = statusText;
+  }
+  interrupted.activities = interrupted.activities.map((activity) => (
+    activity.status === 'active' ? { ...activity, status: 'done' } : activity
+  ));
+  interrupted.activities.push({
+    id: `interrupt-${interrupted.activeRun.runId}-${interruptedAt}`,
+    label: 'Research Run 已中断，未自动重放任何操作',
+    status: 'done',
+    time: interruptedAt,
+  });
+  interrupted.updatedAt = interruptedAt;
+  return interrupted;
+}
+
 export function reconcileRunManifest(conversation, {
   manifest,
   manifestPath,

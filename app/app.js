@@ -22,6 +22,7 @@ import {
   buildRunContinuationPrompt,
   canContinueRecoveredRun,
   conversationSnapshot,
+  markRunInterrupted,
   prepareConversationForNextRun,
   reconcileRunManifest,
   recoverInterruptedRuns,
@@ -1520,28 +1521,15 @@ function failRun(event) {
 async function interruptRun(event) {
   if (!state.activeRun) return;
   const run = state.activeRun;
-  const conversation = state.conversations.find((item) => item.id === run.conversationId);
-  const message = conversation?.messages.find((item) => item.id === run.assistantId);
+  const current = state.conversations.find((item) => item.id === run.conversationId);
+  let conversation = current;
   const interruptedAt = nowISO();
-  if (conversation && message) {
-    message.status = 'needs-review';
-    message.statusText = '应用或本地运行服务中断，需要复核后可继续';
-    if (conversation.activeRun?.runId === run.runId) {
-      conversation.activeRun = {
-        ...conversation.activeRun,
-        status: 'interrupted',
-        recoveryStatus: 'needs-review',
-        interruptedAt,
-      };
-    }
-    conversation.updatedAt = interruptedAt;
-    conversation.activities = conversation.activities.map((activity) => ({ ...activity, status: 'done' }));
-    conversation.activities.push({
-      id: uid(),
-      label: 'Research Run 已中断，未自动重放任何操作',
-      status: 'done',
-      time: interruptedAt,
+  if (conversation) {
+    conversation = markRunInterrupted(conversation, {
+      interruptedAt,
+      statusText: '应用或本地运行服务中断，需要复核后可继续',
     });
+    state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
   }
   clearInterval(state.elapsedTimer);
   state.activeRun = null;
