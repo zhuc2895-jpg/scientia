@@ -20,15 +20,17 @@ import {
 import { sourceCheckpointPrompt } from './checkpoint-presentation.js';
 import {
   buildRunContinuationPrompt,
+  cancelRecoveredRun,
   canContinueRecoveredRun,
   conversationSnapshot,
   markRunInterrupted,
+  markRunWaitingForCheckpoint,
   prepareConversationForNextRun,
   reconcileRunManifest,
   recoverInterruptedRuns,
-  terminateRecoveredRun,
   tryNormalizeConversation,
 } from './conversation-state.js';
+import { isRunAwaitingResolution } from './research-run.js';
 
 const bridge = window.scienceAgent ?? createPreviewBridge();
 const isPreview = !window.scienceAgent;
@@ -107,6 +109,7 @@ const els = {
   composer: $('#composer'),
   attachmentTray: $('#attachment-tray'),
   send: $('#send-button'),
+  checkpoint: $('#checkpoint-button'),
   stop: $('#stop-button'),
   evidenceToggle: $('#evidence-toggle'),
   modelChip: $('#model-chip'),
@@ -950,15 +953,15 @@ function emptyAssistantMarkup(message) {
   if (message.status === 'waiting-checkpoint') {
     const conversation = activeConversation();
     const canTerminate = conversation?.activeRun?.assistantId === message.id;
-    return `<div class="message-needs-review"><strong>运行已暂停，等待 Checkpoint</strong><span>${escapeHTML(message.statusText || 'Research Run 正在等待用户决策。')}</span>${canTerminate ? '<div class="run-review-actions"><button type="button" class="terminate-run-button" data-terminate-run="true">终止该运行</button></div>' : ''}</div>${message.content ? `<div class="markdown">${renderMarkdown(message.content)}</div>` : ''}`;
+    return `<div class="message-needs-review"><strong>Research Run 正在等待 Checkpoint</strong><span>${escapeHTML(message.statusText || 'Research Run 正在等待用户决策。')}</span>${canTerminate ? '<div class="run-review-actions"><button type="button" class="cancel-run-button" data-cancel-run="true">取消 Research Run</button></div>' : ''}</div>${message.content ? `<div class="markdown">${renderMarkdown(message.content)}</div>` : ''}`;
   }
   if (message.status === 'needs-review') {
     const conversation = activeConversation();
     const canContinue = conversation?.activeRun?.assistantId === message.id && canContinueRecoveredRun(conversation);
     const canTerminate = conversation?.activeRun?.assistantId === message.id
-      && ['interrupted', 'waiting-checkpoint'].includes(conversation.activeRun.status);
+      && isRunAwaitingResolution(conversation.activeRun.status);
     const controls = canContinue || canTerminate
-      ? `<div class="run-review-actions">${canContinue ? '<button type="button" class="continue-run-button" data-continue-run="true">复核并继续研究</button>' : ''}${canTerminate ? '<button type="button" class="terminate-run-button" data-terminate-run="true">终止该运行</button>' : ''}</div>`
+      ? `<div class="run-review-actions">${canContinue ? '<button type="button" class="continue-run-button" data-continue-run="true">复核并继续研究</button>' : ''}${canTerminate ? '<button type="button" class="cancel-run-button" data-cancel-run="true">取消 Research Run</button>' : ''}</div>`
       : '';
     return `<div class="message-needs-review"><strong>运行已中断，需要复核</strong><span>${escapeHTML(message.statusText || '应用重启前的研究运行尚未完成。')}</span>${controls}</div>${message.content ? `<div class="markdown">${renderMarkdown(message.content)}</div>` : ''}`;
   }
@@ -1167,6 +1170,7 @@ function applyRuntimeState() {
   els.send.disabled = busy || starting || !els.prompt.value.trim();
   els.send.hidden = busy;
   els.stop.hidden = !busy;
+  els.checkpoint.hidden = !busy;
 }
 
 function renderAppTabs() {
@@ -1628,21 +1632,15 @@ function handleAgentEvent(event) {
     return;
   }
   if (event.type === 'checkpoint') {
-    if (conversation && message) {
-      message.status = 'waiting-checkpoint';
-      message.statusText = '研究已暂停，等待 Checkpoint 决策';
-      message.content = event.text || message.content || '';
-      message.usage = event.usage || message.usage || null;
-      message.manifestPath = event.run?.manifestPath || message.manifestPath || null;
-      if (conversation.activeRun?.runId === run.runId) {
-        conversation.activeRun.status = 'waiting-checkpoint';
-        conversation.activeRun.checkpoint = event.checkpoint || null;
-        conversation.activeRun.usage = event.usage || conversation.activeRun.usage || null;
-        conversation.activeRun.manifestPath = event.run?.manifestPath || conversation.activeRun.manifestPath || null;
-      }
-      conversation.updatedAt = nowISO();
-      conversation.activities = conversation.activities.map((activity) => ({ ...activity, status: 'done' }));
-      conversation.activities.push({ id: uid(), label: 'Research Run 已暂停，等待 Checkpoint', status: 'done', time: nowISO() });
+    if (conversation) {
+      conversation = markRunWaitingForCheckpoint(conversation, {
+        checkpoint: event.checkpoint || { id: `checkpoint-${run.runId}`, type: 'user-requested' },
+        manifestPath: event.run?.manifestPath || conversation.activeRun?.manifestPath || null,
+        usage: event.usage || null,
+        at: nowISO(),
+      });
+      if (message && event.text) message.content = event.text;
+      state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
     }
     clearInterval(state.elapsedTimer);
     state.activeRun = null;
@@ -1753,6 +1751,13 @@ async function continueRecoveredRun(messageId) {
     return;
   }
   const message = conversation.messages.find((item) => item.id === messageId);
+  const sideEffects = Array.isArray(run.manifest?.sideEffects) ? run.manifest.sideEffects : [];
+  if (sideEffects.length) {
+    const receiptLines = sideEffects.map((effect) => (
+      `- ${effect.status || 'unknown'}: ${effect.kind || 'side-effect'} · ${effect.toolName || 'unknown tool'}`
+    )).join('\n');
+    if (!window.confirm(`以下副作用记录需要复核：\n${receiptLines}\n\n已完成的操作不会自动重放；状态未知的操作必须先确认。是否继续？`)) return;
+  }
   const continuationPrompt = buildRunContinuationPrompt(conversation, messageId);
   await sendResearchTask({
     promptOverride: continuationPrompt,
@@ -1761,27 +1766,27 @@ async function continueRecoveredRun(messageId) {
   });
 }
 
-async function terminateInterruptedRun() {
+async function cancelInterruptedRun() {
   const conversation = activeConversation();
   const run = conversation?.activeRun;
-  if (!conversation || !run || !['interrupted', 'waiting-checkpoint'].includes(run.status)) {
-    showToast('没有可终止的已中断 Research Run。');
+  if (!conversation || !run || !isRunAwaitingResolution(run.status)) {
+    showToast('没有可取消的 Research Run。');
     return;
   }
-  if (!window.confirm('终止后不会自动重放任何未完成操作。已保存的研究记录仍会保留。是否继续？')) return;
+  if (!window.confirm('取消后不会自动重放任何未完成操作。已保存的研究记录仍会保留。是否继续？')) return;
   try {
-    await bridge.terminateRun({
+    await bridge.cancelRecoveredRun({
       workspace: state.config?.workspace,
       conversationId: conversation.id,
       runId: run.runId,
     });
-    const terminated = terminateRecoveredRun(conversation);
-    state.conversations = state.conversations.map((item) => item.id === terminated.id ? terminated : item);
-    await persistConversation(terminated);
+    const cancelled = cancelRecoveredRun(conversation);
+    state.conversations = state.conversations.map((item) => item.id === cancelled.id ? cancelled : item);
+    await persistConversation(cancelled);
     renderAll();
-    showToast('已终止该 Research Run。', 4000);
+    showToast('已取消该 Research Run。', 4000);
   } catch (error) {
-    showToast(error.message || '无法终止该 Research Run。', 6000);
+    showToast(error.message || '无法取消该 Research Run。', 6000);
   }
 }
 
@@ -1805,6 +1810,17 @@ async function stopResearchTask() {
   if (conversation) void persistConversation(conversation);
   renderAll();
   try { await bridge.cancelAgent(runId); } catch { /* process may already be gone */ }
+}
+
+async function requestRunCheckpoint() {
+  const runId = state.activeRun?.runId;
+  if (!runId) return;
+  try {
+    await bridge.checkpointAgent(runId);
+    showToast('正在保存 Research Run Checkpoint。', 4000);
+  } catch (error) {
+    showToast(error.message || '无法保存 Research Run Checkpoint。', 6000);
+  }
 }
 
 async function attachResearchFiles() {
@@ -2226,6 +2242,7 @@ function bindEvents() {
   });
   els.send.addEventListener('click', () => void sendResearchTask());
   els.stop.addEventListener('click', () => void stopResearchTask());
+  els.checkpoint.addEventListener('click', () => void requestRunCheckpoint());
   els.evidenceToggle.addEventListener('click', () => {
     state.evidenceMode = !state.evidenceMode;
     localStorage.setItem(UI_KEY + '.evidence', state.evidenceMode ? 'on' : 'off');
@@ -2316,9 +2333,9 @@ function bindEvents() {
       if (messageId) await continueRecoveredRun(messageId);
       return;
     }
-    const terminateRun = event.target.closest('[data-terminate-run]');
-    if (terminateRun) {
-      await terminateInterruptedRun();
+    const cancelRun = event.target.closest('[data-cancel-run]');
+    if (cancelRun) {
+      await cancelInterruptedRun();
       return;
     }
     const openArtifact = event.target.closest('[data-open-artifact]');
@@ -2885,8 +2902,18 @@ function createPreviewBridge() {
       listener?.({ type: 'cancelled', runId });
       return { cancelled: true };
     },
+    async checkpointAgent(runId) {
+      clearTimeout(activeTimer);
+      listener?.({
+        type: 'checkpoint',
+        runId,
+        message: 'Research Run is waiting for a durable Checkpoint.',
+        checkpoint: { id: `checkpoint-${runId}`, type: 'user-requested' },
+      });
+      return { checkpointed: true };
+    },
     async recoverRun() { return null; },
-    async terminateRun() { return { manifest: { status: 'cancelled' }, manifestPath: null }; },
+    async cancelRecoveredRun() { return { manifest: { status: 'cancelled' }, manifestPath: null }; },
     onAgentEvent(callback) { listener = callback; return () => { listener = null; }; },
     async runtime() { return { platform: 'win32', version: 'preview', electron: 'preview', workspaceDefault: previewWorkspace, dshHome: 'preview' }; },
     async quitApp() { return true; },

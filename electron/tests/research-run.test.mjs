@@ -3,9 +3,13 @@ import test from 'node:test';
 
 import {
   createResearchRunRecord,
+  createRunAuditMetadata,
+  isRunAwaitingResolution,
   isTerminalResearchRun,
   isUnfinishedResearchRun,
   recoverInterruptedResearchRun,
+  resolveModelRouting,
+  runtimeEventTransition,
   transitionResearchRun,
 } from '../../app/research-run.js';
 
@@ -85,4 +89,72 @@ test('recovery is idempotent and leaves terminal runs untouched', () => {
     recoverInterruptedResearchRun(completed, { recoveredAt: '2026-11-17T01:00:00.000Z' }),
     completed,
   );
+});
+
+test('interrupted and waiting-checkpoint runs share one recoverable predicate', () => {
+  assert.equal(isRunAwaitingResolution('interrupted'), true);
+  assert.equal(isRunAwaitingResolution('waiting-checkpoint'), true);
+  assert.equal(isRunAwaitingResolution('running'), false);
+  assert.equal(isRunAwaitingResolution('cancelled'), false);
+});
+
+test('runtime events map to one lifecycle transition contract', () => {
+  assert.deepEqual(runtimeEventTransition({ type: 'result' }), {
+    status: 'completed',
+    patch: {},
+  });
+  assert.deepEqual(runtimeEventTransition({ type: 'checkpoint', checkpoint: { id: 'cp-1' } }), {
+    status: 'waiting-checkpoint',
+    patch: { checkpoint: { id: 'cp-1' } },
+  });
+  assert.deepEqual(runtimeEventTransition({ type: 'timeout', message: 'timed out' }), {
+    status: 'failed',
+    patch: { error: 'timed out' },
+  });
+  assert.deepEqual(runtimeEventTransition({ type: 'step', label: 'Search' }), {
+    status: null,
+    patch: { lastStep: 'Search' },
+  });
+  assert.equal(runtimeEventTransition({ type: 'unknown' }), null);
+});
+
+test('run audit metadata is normalized as one lifecycle value', () => {
+  const audit = createRunAuditMetadata({
+    modelRouting: { provider: 'local', model: 'model-a' },
+    promptVersion: 'sha256:prompt',
+    budget: { maxTokens: 1200 },
+    projectContext: { projectId: 'project-1' },
+  });
+
+  assert.deepEqual(audit, {
+    modelRouting: { provider: 'local', model: 'model-a' },
+    promptVersion: 'sha256:prompt',
+    budget: { maxTokens: 1200 },
+    projectContext: { projectId: 'project-1' },
+  });
+  assert.deepEqual(createRunAuditMetadata({ promptVersion: 42 }), {
+    modelRouting: {},
+    promptVersion: null,
+    budget: {},
+    projectContext: {},
+  });
+});
+
+test('model routing records configured provider and profile instead of global constants', () => {
+  assert.deepEqual(resolveModelRouting({
+    provider: 'local-provider',
+    model: 'local-model',
+    harnessProfile: 'custom-profile',
+  }, 'data'), {
+    provider: 'local-provider',
+    model: 'local-model',
+    profile: 'custom-profile',
+    mode: 'data',
+  });
+  assert.deepEqual(resolveModelRouting({ baseUrl: 'http://localhost:8000/v1' }, 'auto'), {
+    provider: 'openai-compatible',
+    model: 'deepseek-v4-flash',
+    profile: 'sdk-minimal',
+    mode: 'auto',
+  });
 });

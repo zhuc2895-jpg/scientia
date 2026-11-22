@@ -47,6 +47,91 @@ export function isUnfinishedResearchRun(status) {
   return UNFINISHED_RESEARCH_RUN_STATUSES.includes(status);
 }
 
+export function isRunAwaitingResolution(status) {
+  return status === 'interrupted' || status === 'waiting-checkpoint';
+}
+
+export function createRunAuditMetadata({
+  modelRouting,
+  promptVersion,
+  budget,
+  projectContext,
+} = {}) {
+  return {
+    modelRouting: modelRouting && typeof modelRouting === 'object' ? { ...modelRouting } : {},
+    promptVersion: typeof promptVersion === 'string' && promptVersion ? promptVersion : null,
+    budget: budget && typeof budget === 'object' ? { ...budget } : {},
+    projectContext: projectContext && typeof projectContext === 'object' ? { ...projectContext } : {},
+  };
+}
+
+export function resolveModelRouting(config = {}, mode = 'auto') {
+  const configuredProvider = typeof config.provider === 'string' && config.provider.trim()
+    ? config.provider.trim()
+    : null;
+  const provider = configuredProvider || (config.baseUrl ? 'openai-compatible' : 'deepseek-official');
+  return {
+    provider,
+    model: typeof config.model === 'string' && config.model.trim() ? config.model.trim() : 'deepseek-v4-flash',
+    profile: typeof config.harnessProfile === 'string' && config.harnessProfile.trim()
+      ? config.harnessProfile.trim()
+      : 'sdk-minimal',
+    mode: typeof mode === 'string' && mode ? mode : 'auto',
+  };
+}
+
+function compactPatch(value) {
+  return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
+}
+
+export function runtimeEventTransition(event) {
+  if (!event || typeof event !== 'object') return null;
+  if (event.type === 'ready') {
+    return {
+      status: 'running',
+      patch: compactPatch({
+        manifestPath: event.research?.manifestPath,
+        auditMetadata: {
+          modelRouting: event.research?.modelRouting,
+          promptVersion: event.research?.promptVersion,
+          budget: event.research?.budget,
+        },
+      }),
+    };
+  }
+  if (event.type === 'step') {
+    return { status: null, patch: { lastStep: event.label || null } };
+  }
+  if (event.type === 'checkpoint') {
+    return {
+      status: 'waiting-checkpoint',
+      patch: compactPatch({
+        checkpoint: event.checkpoint,
+        usage: event.usage,
+        manifestPath: event.run?.manifestPath,
+      }),
+    };
+  }
+  const statusByEvent = {
+    result: 'completed',
+    cancelled: 'cancelled',
+    interrupted: 'interrupted',
+    error: 'failed',
+    timeout: 'failed',
+  };
+  const status = statusByEvent[event.type];
+  if (!status) return null;
+  return {
+    status,
+    patch: compactPatch({
+      usage: event.usage,
+      error: event.message,
+      manifestPath: event.run?.manifestPath,
+      budget: event.run?.budget,
+    }),
+  };
+}
+
 export function createResearchRunRecord({
   runId,
   conversationId,
@@ -54,6 +139,7 @@ export function createResearchRunRecord({
   status = 'queued',
   createdAt = new Date().toISOString(),
   manifestPath = null,
+  auditMetadata,
   modelRouting = {},
   promptVersion = null,
   budget = {},
@@ -61,16 +147,19 @@ export function createResearchRunRecord({
   continuationOfRunId = null,
 } = {}) {
   if (!isResearchRunStatus(status)) throw new Error('Research Run 状态无效。');
+  const audit = createRunAuditMetadata(auditMetadata || {
+    modelRouting,
+    promptVersion,
+    budget,
+    projectContext,
+  });
   return {
     runId: requiredIdentifier(runId, 'Research Run ID '),
     conversationId: requiredIdentifier(conversationId, 'Conversation ID '),
     projectId: requiredIdentifier(projectId, 'Research Project ID '),
     status,
     manifestPath,
-    modelRouting: modelRouting && typeof modelRouting === 'object' ? { ...modelRouting } : {},
-    promptVersion: typeof promptVersion === 'string' ? promptVersion : null,
-    budget: budget && typeof budget === 'object' ? { ...budget } : {},
-    projectContext: projectContext && typeof projectContext === 'object' ? { ...projectContext } : {},
+    ...audit,
     continuationOfRunId: typeof continuationOfRunId === 'string' ? continuationOfRunId : null,
     continuedByRunId: null,
     resolution: null,
@@ -100,6 +189,7 @@ export function transitionResearchRun(run, nextStatus, {
   modelRouting,
   promptVersion,
   projectContext,
+  auditMetadata,
   metadata,
 } = {}) {
   if (!run || typeof run !== 'object') throw new Error('Research Run 记录无效。');
@@ -121,10 +211,16 @@ export function transitionResearchRun(run, nextStatus, {
   if (lastStep !== undefined) next.lastStep = lastStep;
   if (checkpoint !== undefined) next.checkpoint = checkpoint;
   if (usage !== undefined) next.usage = usage;
-  if (budget !== undefined) next.budget = budget && typeof budget === 'object' ? { ...budget } : {};
-  if (modelRouting !== undefined) next.modelRouting = modelRouting && typeof modelRouting === 'object' ? { ...modelRouting } : {};
-  if (promptVersion !== undefined) next.promptVersion = typeof promptVersion === 'string' ? promptVersion : null;
-  if (projectContext !== undefined) next.projectContext = projectContext && typeof projectContext === 'object' ? { ...projectContext } : {};
+  if (auditMetadata !== undefined) {
+    Object.assign(next, createRunAuditMetadata(auditMetadata));
+  } else if (budget !== undefined || modelRouting !== undefined || promptVersion !== undefined || projectContext !== undefined) {
+    Object.assign(next, createRunAuditMetadata({
+      modelRouting: modelRouting === undefined ? run.modelRouting : modelRouting,
+      promptVersion: promptVersion === undefined ? run.promptVersion : promptVersion,
+      budget: budget === undefined ? run.budget : budget,
+      projectContext: projectContext === undefined ? run.projectContext : projectContext,
+    }));
+  }
   if (error !== undefined) next.error = error;
   if (metadata && typeof metadata === 'object') next.metadata = { ...(run.metadata || {}), ...metadata };
 

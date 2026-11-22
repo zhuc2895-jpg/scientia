@@ -8,12 +8,14 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = ROOT / "science_agent" / "bridge.py"
 PATCH = ROOT / "science_agent" / "harness.patch.yml"
 
 from science_agent.research_runtime import verified_claim_records
+from science_agent.bridge import summarise_notification
 
 
 class BridgeSmokeTests(unittest.TestCase):
@@ -40,6 +42,11 @@ class BridgeSmokeTests(unittest.TestCase):
                 class DeepSeekHarness:
                     def __init__(self, **kwargs):
                         self.cwd = Path(kwargs["cwd"])
+                        (self.cwd / ".science" / "harness-kwargs.json").write_text(json.dumps({
+                            "provider": kwargs.get("provider"),
+                            "profile": kwargs.get("profile"),
+                            "model": kwargs.get("model"),
+                        }), encoding="utf-8")
 
                     def __enter__(self):
                         return self
@@ -92,6 +99,12 @@ class BridgeSmokeTests(unittest.TestCase):
                 "maxTokens": 49152,
                 "evidenceMode": True,
                 "mode": "literature",
+                "modelRouting": {
+                    "provider": "local-provider",
+                    "profile": "custom-profile",
+                    "model": "route-model",
+                    "mode": "literature",
+                },
                 "stageKey": "evidence",
                 "activeSources": [{
                     "id": "source-1",
@@ -172,6 +185,12 @@ class BridgeSmokeTests(unittest.TestCase):
             self.assertEqual(len(result["artifacts"][0]["sha256"]), 64)
             manifests = list((workspace / ".science" / "runs").rglob("manifest.json"))
             self.assertEqual(len(manifests), 1)
+            harness_kwargs = json.loads((workspace / ".science" / "harness-kwargs.json").read_text(encoding="utf-8"))
+            self.assertEqual(harness_kwargs, {
+                "provider": "local-provider",
+                "profile": "custom-profile",
+                "model": "smoke-model",
+            })
             manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "completed")
             self.assertEqual(manifest["mode"], "literature")
@@ -269,6 +288,23 @@ class BridgeSmokeTests(unittest.TestCase):
 
 
 class BridgePromptEvidenceTests(unittest.TestCase):
+    def test_tool_notifications_retain_call_identity_for_side_effect_receipts(self) -> None:
+        notification = SimpleNamespace(
+            method="session.event",
+            payload={
+                "event": {
+                    "type": "tool/call",
+                    "data": {"toolName": "file_write", "callId": "call-1"},
+                },
+            },
+        )
+
+        step = summarise_notification("run-1", notification)
+
+        self.assertEqual(step["toolName"], "file_write")
+        self.assertEqual(step["callId"], "call-1")
+        self.assertEqual(step["toolEventType"], "tool/call")
+
     def test_stale_sources_do_not_forward_old_verified_claims(self) -> None:
         source = {
             "verificationState": "verified",

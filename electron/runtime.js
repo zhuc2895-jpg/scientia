@@ -4,6 +4,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BrowserWindow } from 'electron';
 
+import { resolveModelRouting } from '../app/research-run.js';
+
 const RESTART_DELAYS = [1000, 2000, 5000, 10000, 30000];
 
 export function createDaemonManager({
@@ -145,6 +147,7 @@ export function createDaemonManager({
     }
 
     const config = await readConfigFile();
+    const routing = resolveModelRouting(config, 'auto');
     const systemPrompt = await fs.readFile(path.join(rootPath, 'science_agent', 'system_prompt.md'), 'utf8');
     systemPromptVersion = `sha256:${createHash('sha256').update(systemPrompt, 'utf8').digest('hex')}`;
     const env = {
@@ -152,7 +155,9 @@ export function createDaemonManager({
       PYTHONUTF8: '1',
       PYTHONUNBUFFERED: '1',
       DEEPSEEK_API_KEY: apiKey,
-      DSH_MODEL: config.model || 'deepseek-v4-flash',
+      DSH_PROVIDER: routing.provider,
+      DSH_PROFILE: routing.profile,
+      DSH_MODEL: routing.model,
       DSH_SYSTEM_PROMPT: systemPrompt,
     };
     if (config.baseUrl) env.DEEPSEEK_BASE_URL = config.baseUrl;
@@ -239,7 +244,7 @@ export function createDaemonManager({
     const runId = typeof payload?.runId === 'string' ? payload.runId : '';
     const conversationId = typeof payload?.conversationId === 'string' ? payload.conversationId : '';
     const prompt = typeof payload?.prompt === 'string' ? payload.prompt.trim() : '';
-    if (!runId || !conversationId || !prompt) throw new Error('研究任务参数不完整。');
+    if (!runId || !conversationId || !prompt) throw new Error('Research Run 参数不完整。');
     if (prompt.length > 240000) throw new Error('单次任务文本过长，请拆分研究步骤。');
 
     const started = await start();
@@ -250,6 +255,8 @@ export function createDaemonManager({
     const workspace = path.resolve(boundWorkspace);
     await fs.mkdir(workspace, { recursive: true });
     const maxTokens = Number(config.maxTokens) || defaultMaxTokens;
+    const mode = typeof payload.mode === 'string' ? payload.mode : 'auto';
+    const modelRouting = resolveModelRouting(config, mode);
 
     const request = {
       runId,
@@ -260,12 +267,13 @@ export function createDaemonManager({
       patchPath: path.join(rootPath, 'science_agent', 'harness.patch.yml'),
       maxTokens,
       budget: { maxTokens },
+      modelRouting,
       promptVersion: systemPromptVersion,
       projectContext: payload.projectContext && typeof payload.projectContext === 'object'
         ? payload.projectContext
         : {},
       evidenceMode: payload.evidenceMode !== false,
-      mode: typeof payload.mode === 'string' ? payload.mode : 'auto',
+      mode,
       projectId: typeof payload.projectId === 'string' ? payload.projectId : '',
       stageKey: typeof payload.stageKey === 'string' ? payload.stageKey : null,
       researchCharter: payload.researchCharter && typeof payload.researchCharter === 'object'
@@ -281,9 +289,9 @@ export function createDaemonManager({
         try { child.stdin.write(`${JSON.stringify({ type: 'cancel', runId })}\n`); } catch { /* noop */ }
       }
       if (!sender.isDestroyed()) {
-        sender.send('agent:event', { type: 'error', runId, message: '研究任务超过 45 分钟，已停止。' });
+        sender.send('agent:event', { type: 'error', runId, message: 'Research Run 超过 45 分钟，已停止。' });
       }
-      onRunEvent({ type: 'timeout', runId, message: '研究任务超过 45 分钟，已停止。' });
+      onRunEvent({ type: 'timeout', runId, message: 'Research Run 超过 45 分钟，已停止。' });
       clearRun(runId);
     }, 45 * 60 * 1000);
     runTimers.set(runId, timer);
@@ -302,6 +310,12 @@ export function createDaemonManager({
     if (!child?.stdin?.writable || !runId) return { cancelled: false };
     child.stdin.write(`${JSON.stringify({ type: 'cancel', runId })}\n`);
     return { cancelled: true };
+  }
+
+  async function checkpoint(runId) {
+    if (!child?.stdin?.writable || !runId) return { checkpointed: false };
+    child.stdin.write(`${JSON.stringify({ type: 'checkpoint', runId })}\n`);
+    return { checkpointed: true };
   }
 
   async function stop({ forRestart = false } = {}) {
@@ -342,5 +356,5 @@ export function createDaemonManager({
     return { ...state };
   }
 
-  return { start, run, cancel, stop, restart, getState };
+  return { start, run, cancel, checkpoint, stop, restart, getState };
 }

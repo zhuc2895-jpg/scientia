@@ -10,6 +10,14 @@ function safeIdentifier(value, label) {
   return value;
 }
 
+function budgetUseOrUnknown(manifest) {
+  return manifest.budgetUse || {
+    maxTokens: typeof manifest.budget?.maxTokens === 'number' ? manifest.budget.maxTokens : null,
+    tokens: null,
+    usageStatus: 'unknown',
+  };
+}
+
 export async function readRunManifest({ workspace, conversationId, runId }) {
   if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) throw new Error('研究工作区无效。');
   const safeConversationId = safeIdentifier(conversationId, '会话 ID');
@@ -62,6 +70,7 @@ export async function recoverRunManifest({
     interruptedAt: recoveredAt,
     updatedAt: recoveredAt,
     recoveryReason: 'application-restart',
+    budgetUse: budgetUseOrUnknown(recovered.manifest),
     statusHistory: [
       ...(Array.isArray(recovered.manifest.statusHistory) ? recovered.manifest.statusHistory : []),
       { status: 'interrupted', at: recoveredAt },
@@ -75,7 +84,7 @@ export async function cancelRunManifest({
   conversationId,
   runId,
   cancelledAt = new Date().toISOString(),
-  reason = 'User terminated the interrupted Research Run.',
+  reason = 'User cancelled the interrupted Research Run.',
 }) {
   const current = await readRunManifest({ workspace, conversationId, runId });
   if (isTerminalResearchRun(current.manifest.status)) return current;
@@ -84,15 +93,36 @@ export async function cancelRunManifest({
     status: 'cancelled',
     finishedAt: cancelledAt,
     updatedAt: cancelledAt,
-    resolution: 'terminated',
+    resolution: 'cancelled',
     error: current.manifest.error || reason,
-    budgetUse: current.manifest.budgetUse || {
-      maxTokens: current.manifest.budget?.maxTokens || null,
-      tokens: 0,
-    },
+    budgetUse: budgetUseOrUnknown(current.manifest),
     statusHistory: [
       ...(Array.isArray(current.manifest.statusHistory) ? current.manifest.statusHistory : []),
       { status: 'cancelled', at: cancelledAt },
+    ],
+  };
+  return writeRunManifest({ workspace, conversationId, runId, manifest });
+}
+
+export async function checkpointRunManifest({
+  workspace,
+  conversationId,
+  runId,
+  checkpoint,
+  checkpointedAt = new Date().toISOString(),
+}) {
+  const current = await readRunManifest({ workspace, conversationId, runId });
+  if (isTerminalResearchRun(current.manifest.status)) return current;
+  const manifest = {
+    ...current.manifest,
+    status: 'waiting-checkpoint',
+    checkpoint,
+    checkpointedAt,
+    updatedAt: checkpointedAt,
+    budgetUse: budgetUseOrUnknown(current.manifest),
+    statusHistory: [
+      ...(Array.isArray(current.manifest.statusHistory) ? current.manifest.statusHistory : []),
+      { status: 'waiting-checkpoint', at: checkpointedAt },
     ],
   };
   return writeRunManifest({ workspace, conversationId, runId, manifest });
@@ -113,10 +143,7 @@ export async function failRunManifest({
     finishedAt: failedAt,
     updatedAt: failedAt,
     error,
-    budgetUse: current.manifest.budgetUse || {
-      maxTokens: current.manifest.budget?.maxTokens || null,
-      tokens: 0,
-    },
+    budgetUse: budgetUseOrUnknown(current.manifest),
     statusHistory: [
       ...(Array.isArray(current.manifest.statusHistory) ? current.manifest.statusHistory : []),
       { status: 'failed', at: failedAt },

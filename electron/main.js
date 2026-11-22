@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createDaemonManager } from './runtime.js';
 import { openProductRepository } from './product-repository.js';
 import { createAppLifecycle } from './app-lifecycle.js';
-import { cancelRunManifest, failRunManifest, recoverRunManifest } from './run-recovery.js';
+import { cancelRunManifest, checkpointRunManifest, failRunManifest, recoverRunManifest } from './run-recovery.js';
 import { captureSecretFromUser } from './native-secret-input.js';
 import { createImportAuthorizer } from './import-authorizer.js';
 import { resolveWorkspaceEntry } from './workspace-paths.js';
@@ -19,8 +19,15 @@ import { removeManagedProjectWorkspace } from './project-workspace.js';
 import { isWithin, pathKey } from './path-boundary.js';
 import { createConfigStore } from './config-store.js';
 import { createResearchProjectLifecycle } from './research-project-lifecycle.js';
+import { persistResearchRunRuntimeEvent } from './research-run-events.js';
 import { researchCharterContentString, researchCharterFieldsEqual } from '../app/research-charter.js';
 import { evaluateResearchRunPolicy } from '../app/research-run-policy.js';
+import {
+  createRunAuditMetadata,
+  isRunAwaitingResolution,
+  isUnfinishedResearchRun,
+  resolveModelRouting,
+} from '../app/research-run.js';
 import { fetchSourceContent, ingestReference, ingestSourceFiles } from './source-ingestion.js';
 import { verifySourceEvidence } from './source-verification.js';
 import { installSourceRevision, removeStagedSourceRevision, stageSourceRevision } from './source-revision.js';
@@ -907,14 +914,17 @@ async function runAgent(payload, sender) {
     },
   };
   const runConfig = await getConfigStore().read().catch(() => ({}));
+  const modelRouting = resolveModelRouting(runConfig, payload?.mode || 'auto');
   productRepository.createResearchRun({
     runId: payload?.runId,
     conversationId: payload?.conversationId,
     manifestPath: null,
-    modelRouting: { provider: 'deepseek-official', model: runConfig.model || DEFAULT_MODEL, mode: payload?.mode || 'auto' },
-    promptVersion: null,
-    budget: { maxTokens: Number(runConfig.maxTokens) || DEFAULT_MAX_TOKENS },
-    projectContext: enrichedPayload.projectContext,
+    auditMetadata: createRunAuditMetadata({
+      modelRouting,
+      promptVersion: null,
+      budget: { maxTokens: Number(runConfig.maxTokens) || DEFAULT_MAX_TOKENS },
+      projectContext: enrichedPayload.projectContext,
+    }),
     continuationOfRunId: payload?.continuationOfRunId || null,
   });
   try {
@@ -953,87 +963,40 @@ async function cancelAgent(runId) {
         if (error?.code !== 'ENOENT') console.error('[science-agent] Run Manifest cancellation failed:', error);
       });
     }
-    if (['running', 'queued', 'waiting-checkpoint'].includes(run.status)) {
+    if (isUnfinishedResearchRun(run.status)) {
       productRepository.transitionResearchRun({ runId, status: 'cancelled', error: 'Cancelled by the user.' });
     }
   }
   return result;
 }
 
+async function checkpointAgent(runId) {
+  if (!runtimeManager) return { checkpointed: false };
+  const result = await runtimeManager.checkpoint(runId);
+  const run = productRepository?.getResearchRun(runId);
+  const workspace = productRepository?.getActiveResearchWorkspacePath();
+  if (run && workspace) {
+    await checkpointRunManifest({
+      workspace,
+      conversationId: run.conversationId,
+      runId,
+      checkpoint: {
+        id: `checkpoint-${runId}`,
+        type: 'user-requested',
+      },
+    });
+  }
+  return result;
+}
+
 function persistRuntimeRunEvent(event) {
   if (!productRepository || !event?.runId) return;
-  try {
-    if (event.type === 'ready') {
-      productRepository.transitionResearchRun({
-        runId: event.runId,
-        status: 'running',
-        manifestPath: event.research?.manifestPath || null,
-        modelRouting: event.research?.modelRouting,
-        promptVersion: event.research?.promptVersion,
-        budget: event.research?.budget,
-      });
-      return;
-    }
-    if (event.type === 'step') {
-      const run = productRepository.getResearchRun(event.runId);
-      if (!run) return;
-      productRepository.transitionResearchRun({
-        runId: event.runId,
-        status: run.status,
-        lastStep: event.label || null,
-      });
-      return;
-    }
-    if (event.type === 'checkpoint') {
-      productRepository.transitionResearchRun({
-        runId: event.runId,
-        status: 'waiting-checkpoint',
-        checkpoint: event.checkpoint || null,
-        usage: event.usage || null,
-        manifestPath: event.run?.manifestPath || null,
-      });
-      return;
-    }
-    if (event.type === 'timeout') {
-      const run = productRepository.getResearchRun(event.runId);
-      const workspace = productRepository.getActiveResearchWorkspacePath();
-      if (run && workspace) {
-        void failRunManifest({
-          workspace,
-          conversationId: run.conversationId,
-          runId: event.runId,
-          error: event.message || 'Research Run timed out.',
-        }).catch((error) => {
-          if (error?.code !== 'ENOENT') console.error('[science-agent] Run Manifest timeout update failed:', error);
-        });
-      }
-      productRepository.transitionResearchRun({
-        runId: event.runId,
-        status: 'failed',
-        error: event.message || 'Research Run timed out.',
-      });
-      return;
-    }
-    const statusByEvent = {
-      result: 'completed',
-      cancelled: 'cancelled',
-      interrupted: 'interrupted',
-      error: 'failed',
-    };
-    const status = statusByEvent[event.type];
-    if (!status) return;
-    productRepository.transitionResearchRun({
-      runId: event.runId,
-      status,
-      usage: event.usage || null,
-      error: event.message || null,
-      lastStep: event.run?.lastStep || null,
-      manifestPath: event.run?.manifestPath || null,
-      budget: event.run?.budget,
-    });
-  } catch (error) {
-    console.error('[science-agent] Research Run persistence failed:', error);
-  }
+  void persistResearchRunRuntimeEvent({
+    event,
+    repository: productRepository,
+    workspace: productRepository.getActiveResearchWorkspacePath(),
+    failManifest: failRunManifest,
+  }).catch((error) => console.error('[science-agent] Research Run persistence failed:', error));
 }
 
 function installIpc() {
@@ -1257,6 +1220,7 @@ function installIpc() {
   ipcMain.handle('sources:verify', async (_event, payload) => verifyProjectSource(payload));
   ipcMain.handle('agent:run', async (event, payload) => runAgent(payload, event.sender));
   ipcMain.handle('agent:cancel', async (_event, runId) => cancelAgent(runId));
+  ipcMain.handle('agent:checkpoint', async (_event, runId) => checkpointAgent(runId));
   ipcMain.handle('research:recover-run', async (_event, payload) => {
     const workspace = normalizeWorkspace(payload?.workspace);
     const projectWorkspace = productRepository.getActiveResearchWorkspacePath();
@@ -1280,36 +1244,36 @@ function installIpc() {
     }
     return recovered;
   });
-  ipcMain.handle('research:terminate-run', async (_event, payload) => {
+  ipcMain.handle('research:cancel-recovered-run', async (_event, payload) => {
     const workspace = normalizeWorkspace(payload?.workspace);
     const projectWorkspace = productRepository.getActiveResearchWorkspacePath();
     if (!projectWorkspace || pathKey(workspace) !== pathKey(projectWorkspace)) {
       throw new Error('只能从当前 Research Project 的 Research Workspace 终止运行。');
     }
     const existing = productRepository.getResearchRun(payload?.runId);
-    let terminated;
+    let cancelled;
     try {
-      terminated = await cancelRunManifest({
+      cancelled = await cancelRunManifest({
         workspace,
         conversationId: payload?.conversationId,
         runId: payload?.runId,
-        reason: 'User terminated the interrupted Research Run.',
+        reason: 'User cancelled the interrupted Research Run.',
       });
     } catch (error) {
       if (error?.code !== 'ENOENT' || !existing) throw error;
-      terminated = {
-        manifest: { runId: payload.runId, status: 'cancelled', resolution: 'terminated' },
+      cancelled = {
+        manifest: { runId: payload.runId, status: 'cancelled', resolution: 'cancelled' },
         manifestPath: null,
         missingManifest: true,
       };
     }
-    if (['interrupted', 'waiting-checkpoint'].includes(existing?.status)) {
+    if (isRunAwaitingResolution(existing?.status)) {
       productRepository.resolveInterruptedResearchRun({
         runId: payload.runId,
-        resolution: 'terminated',
+        resolution: 'cancelled',
       });
     }
-    return terminated;
+    return cancelled;
   });
   ipcMain.handle('app:runtime', async () => ({
     platform: process.platform,

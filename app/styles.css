@@ -233,10 +233,10 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .message-needs-review { display: grid; gap: 4px; border: 1px solid color-mix(in srgb, var(--brass) 28%, var(--line)); background: color-mix(in srgb, var(--brass) 8%, transparent); border-radius: 12px; padding: 12px 14px; color: var(--ink); font-size: 12px; line-height: 1.6; }
 .message-needs-review strong { color: var(--brass); font-size: 11px; letter-spacing: .04em; text-transform: uppercase; }
 .run-review-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
-.continue-run-button, .terminate-run-button { border: 1px solid color-mix(in srgb, var(--brass) 42%, var(--line)); background: var(--panel); color: var(--brass); border-radius: 8px; padding: 6px 10px; font-size: 11px; cursor: pointer; }
+.continue-run-button, .cancel-run-button { border: 1px solid color-mix(in srgb, var(--brass) 42%, var(--line)); background: var(--panel); color: var(--brass); border-radius: 8px; padding: 6px 10px; font-size: 11px; cursor: pointer; }
 .continue-run-button:hover { background: var(--brass-soft); }
-.terminate-run-button { border-color: color-mix(in srgb, var(--danger) 30%, var(--line)); color: var(--danger); }
-.terminate-run-button:hover { background: var(--coral-soft); }
+.cancel-run-button { border-color: color-mix(in srgb, var(--danger) 30%, var(--line)); color: var(--danger); }
+.cancel-run-button:hover { background: var(--coral-soft); }
 
 .markdown { color: var(--ink-soft); font-size: 13.5px; line-height: 1.78; overflow-wrap: anywhere; }
 .markdown > :first-child { margin-top: 0; }
@@ -286,6 +286,8 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .evidence-toggle.active .toggle-thumb { transform: translateX(10px); }
 .keyboard-hint { color: var(--faint); font-size: 9.5px; white-space: nowrap; }
 .send-button, .stop-button { width: 34px; height: 34px; border: 0; border-radius: 11px; display: grid; place-items: center; cursor: pointer; transition: .16s ease; }
+.checkpoint-button { height: 34px; border: 1px solid color-mix(in srgb, var(--brass) 32%, var(--line)); border-radius: 11px; background: var(--panel); color: var(--brass); padding: 0 10px; font: inherit; font-size: 10px; letter-spacing: .04em; cursor: pointer; }
+.checkpoint-button:hover { background: var(--brass-soft); }
 .send-button { background: var(--moss-dark); color: white; box-shadow: 0 5px 12px rgba(36,79,68,.18); }
 .send-button:hover { background: #173e34; transform: translateY(-1px); }
 .send-button:disabled { background: var(--line-strong); color: var(--panel); box-shadow: none; cursor: default; transform: none; }

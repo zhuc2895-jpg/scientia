@@ -189,6 +189,34 @@ def cancel_turn(run_id: str | None = None) -> None:
     emit({"type": "status", "state": "idle", "activeRunId": None})
 
 
+def checkpoint_turn(run_id: str | None = None, checkpoint: dict[str, Any] | None = None) -> None:
+    global ACTIVE
+    with LOCK:
+        active = ACTIVE
+        if active is None:
+            emit({"type": "status", "state": "idle", "activeRunId": None})
+            return
+        if run_id and active.get("runId") != run_id:
+            return
+        ACTIVE = None
+        process = active.get("process")
+
+    effective_run_id = run_id or active.get("runId")
+    emit({
+        "type": "checkpoint",
+        "runId": effective_run_id,
+        "message": "Research Run is waiting for a durable Checkpoint.",
+        "checkpoint": checkpoint or {
+            "id": f"checkpoint-{effective_run_id}",
+            "type": "user-requested",
+            "requestedAt": time.time(),
+        },
+    })
+    if process is not None:
+        terminate_process_tree(process)
+    emit({"type": "status", "state": "idle", "activeRunId": None})
+
+
 def handle(command: dict[str, Any]) -> bool:
     command_type = command.get("type")
     if command_type == "run":
@@ -199,6 +227,12 @@ def handle(command: dict[str, Any]) -> bool:
             emit({"type": "error", "message": "run.request must be an object."})
     elif command_type == "cancel":
         cancel_turn(command.get("runId"))
+    elif command_type == "checkpoint":
+        checkpoint = command.get("checkpoint")
+        checkpoint_turn(
+            command.get("runId"),
+            checkpoint if isinstance(checkpoint, dict) else None,
+        )
     elif command_type == "status":
         with LOCK:
             active = ACTIVE

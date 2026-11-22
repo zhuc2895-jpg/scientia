@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { normalizeConversation } from '../app/conversation-state.js';
 import {
   createResearchRunRecord,
+  isRunAwaitingResolution,
   isUnfinishedResearchRun,
   transitionResearchRun as transitionResearchRunState,
 } from '../app/research-run.js';
@@ -1171,7 +1172,7 @@ export function openProductRepository({ databasePath }) {
     const row = getResearchRunRow(runId, project.id);
     if (!row) throw new Error('无法处理不存在的 Research Run。');
     const run = deserializeResearchRun(row);
-    if (!['interrupted', 'waiting-checkpoint'].includes(run.status)) {
+    if (!isRunAwaitingResolution(run.status)) {
       throw new Error('只能终止已中断或等待 Checkpoint 的 Research Run。');
     }
     if (resolution === 'continued') {
@@ -1185,14 +1186,14 @@ export function openProductRepository({ databasePath }) {
         updatedAt: resolvedAt,
       }, project.id);
     }
-    if (resolution !== 'terminated') throw new Error('Research Run 处理方式无效。');
+    if (resolution !== 'cancelled') throw new Error('Research Run 处理方式无效。');
     const cancelled = transitionResearchRunState(run, 'cancelled', {
       at: resolvedAt,
-      metadata: { resolution: 'terminated' },
+      metadata: { resolution: 'cancelled' },
     });
     return persistResearchRunRecord({
       ...cancelled,
-      resolution: 'terminated',
+      resolution: 'cancelled',
       resolvedAt,
     }, project.id);
   }

@@ -7,6 +7,7 @@ import test from 'node:test';
 
 import {
   cancelRunManifest,
+  checkpointRunManifest,
   failRunManifest,
   readRunManifest,
   recoverRunManifest,
@@ -53,6 +54,7 @@ test('restart recovery marks an unfinished manifest interrupted without changing
 
   assert.equal(recovered.manifest.status, 'interrupted');
   assert.equal(recovered.manifest.interruptedAt, '2026-11-17T01:00:00.000Z');
+  assert.deepEqual(recovered.manifest.budgetUse, { maxTokens: null, tokens: null, usageStatus: 'unknown' });
   const persisted = JSON.parse(await readFile(manifestPath, 'utf8'));
   assert.equal(persisted.status, 'interrupted');
 
@@ -66,7 +68,7 @@ test('restart recovery marks an unfinished manifest interrupted without changing
   assert.equal(second.manifest.interruptedAt, '2026-11-17T01:00:00.000Z');
 });
 
-test('terminating an interrupted run records a cancelled manifest', async (t) => {
+test('cancelling an interrupted run records a cancelled manifest', async (t) => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-recovery-'));
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   const runDirectory = path.join(workspace, '.science', 'runs', 'conversation-1', 'run-1');
@@ -84,13 +86,13 @@ test('terminating an interrupted run records a cancelled manifest', async (t) =>
     conversationId: 'conversation-1',
     runId: 'run-1',
     cancelledAt: '2026-11-17T01:10:00.000Z',
-    reason: 'User terminated the interrupted run.',
+    reason: 'User cancelled the interrupted run.',
   });
 
   assert.equal(result.manifest.status, 'cancelled');
   assert.equal(result.manifest.finishedAt, '2026-11-17T01:10:00.000Z');
-  assert.equal(result.manifest.resolution, 'terminated');
-  assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: 0 });
+  assert.equal(result.manifest.resolution, 'cancelled');
+  assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: null, usageStatus: 'unknown' });
 });
 
 test('a timed-out run gets a terminal failed manifest with budget use', async (t) => {
@@ -117,5 +119,33 @@ test('a timed-out run gets a terminal failed manifest with budget use', async (t
   assert.equal(result.manifest.status, 'failed');
   assert.equal(result.manifest.finishedAt, '2026-11-17T01:15:00.000Z');
   assert.equal(result.manifest.error, 'Run timed out.');
-  assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: 0 });
+  assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: null, usageStatus: 'unknown' });
+});
+
+test('a user-requested checkpoint is persisted without terminating the run', async (t) => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-recovery-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const runDirectory = path.join(workspace, '.science', 'runs', 'conversation-1', 'run-1');
+  mkdirSync(runDirectory, { recursive: true });
+  writeFileSync(path.join(runDirectory, 'manifest.json'), JSON.stringify({
+    runId: 'run-1',
+    conversationId: 'conversation-1',
+    status: 'running',
+    startedAt: '2026-11-17T00:00:00.000Z',
+    budget: { maxTokens: 49152 },
+  }), 'utf8');
+
+  const result = await checkpointRunManifest({
+    workspace,
+    conversationId: 'conversation-1',
+    runId: 'run-1',
+    checkpoint: { id: 'checkpoint-1', type: 'user-requested' },
+    checkpointedAt: '2026-11-17T01:20:00.000Z',
+  });
+
+  assert.equal(result.manifest.status, 'waiting-checkpoint');
+  assert.equal(result.manifest.checkpoint.id, 'checkpoint-1');
+  assert.equal(result.manifest.checkpointedAt, '2026-11-17T01:20:00.000Z');
+  assert.equal(result.manifest.finishedAt, undefined);
+  assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: null, usageStatus: 'unknown' });
 });

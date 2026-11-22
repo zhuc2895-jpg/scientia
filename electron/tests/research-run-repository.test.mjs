@@ -125,7 +125,7 @@ test('a Project cannot start a second unfinished Research Run', (t) => {
   );
 });
 
-test('continuing or terminating an interrupted run records its resolution', (t) => {
+test('continuing or cancelling an interrupted run records its resolution', (t) => {
   const { directory, databasePath } = temporaryDatabase();
   const repository = openRepository(databasePath);
   t.after(() => {
@@ -142,9 +142,9 @@ test('continuing or terminating an interrupted run records its resolution', (t) 
     createdAt: '2026-11-17T01:01:00.000Z',
   });
   repository.recoverUnfinishedResearchRuns({ recoveredAt: '2026-11-17T01:02:00.000Z' });
-  const terminated = repository.resolveInterruptedResearchRun({
+  const cancelled = repository.resolveInterruptedResearchRun({
     runId: 'next-run',
-    resolution: 'terminated',
+    resolution: 'cancelled',
     resolvedAt: '2026-11-17T01:02:00.000Z',
   });
   const prior = repository.listResearchRuns().find((run) => run.runId === 'continued-run');
@@ -153,15 +153,15 @@ test('continuing or terminating an interrupted run records its resolution', (t) 
   assert.equal(prior.status, 'interrupted');
   assert.equal(prior.resolution, 'continued');
   assert.equal(prior.continuedByRunId, 'next-run');
-  assert.equal(terminated.status, 'cancelled');
-  assert.equal(terminated.resolution, 'terminated');
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.resolution, 'cancelled');
 
   createRun(repository, { runId: 'waiting-run' });
   repository.transitionResearchRun({ runId: 'waiting-run', status: 'running', at: '2026-11-17T01:03:00.000Z' });
   repository.transitionResearchRun({ runId: 'waiting-run', status: 'waiting-checkpoint', at: '2026-11-17T01:04:00.000Z' });
   const waitingTerminated = repository.resolveInterruptedResearchRun({
     runId: 'waiting-run',
-    resolution: 'terminated',
+    resolution: 'cancelled',
     resolvedAt: '2026-11-17T01:05:00.000Z',
   });
   assert.equal(waitingTerminated.status, 'cancelled');

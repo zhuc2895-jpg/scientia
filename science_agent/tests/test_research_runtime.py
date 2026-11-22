@@ -13,6 +13,7 @@ from science_agent.research_runtime import (
     finalize_research_run,
     prepare_research_run,
     record_research_run_progress,
+    side_effect_receipt,
 )
 
 
@@ -105,6 +106,7 @@ class ResearchRuntimeTests(unittest.TestCase):
             saved = json.loads(manifest.read_text(encoding="utf-8"))
             self.assertEqual(saved["status"], "completed")
             self.assertEqual(saved["evidenceAdded"], 1)
+            self.assertEqual(saved["budgetUse"], {"maxTokens": None, "tokens": None, "usageStatus": "unknown"})
 
     def test_assess_result_flags_missing_delivery_evidence(self) -> None:
         quality = assess_result(
@@ -782,6 +784,68 @@ class ResearchRuntimeTests(unittest.TestCase):
                 "tool/call · literature_search",
                 "tool/result · literature_search",
             ])
+
+    def test_manifest_uses_the_supplied_model_route_instead_of_a_hard_coded_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            context = prepare_research_run(
+                workspace,
+                conversation_id="conversation-route",
+                run_id="run-route",
+                prompt="Route the request accurately.",
+                model="local-model",
+                model_routing={
+                    "provider": "local-provider",
+                    "model": "local-model",
+                    "profile": "custom-profile",
+                    "mode": "literature",
+                },
+            )
+
+            manifest = json.loads(
+                (workspace / ".science" / "runs" / context["sessionKey"] / context["runKey"] / "manifest.json")
+                .read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["modelRouting"], {
+                "provider": "local-provider",
+                "model": "local-model",
+                "profile": "custom-profile",
+                "mode": "literature",
+            })
+
+    def test_side_effect_receipts_are_retained_in_the_run_manifest(self) -> None:
+        self.assertEqual(
+            side_effect_receipt("file_write", call_id="call-1", status="started"),
+            {"kind": "write", "toolName": "file_write", "callId": "call-1", "status": "started"},
+        )
+        self.assertEqual(
+            side_effect_receipt("web_fetch", call_id="call-2", status="completed"),
+            {"kind": "external", "toolName": "web_fetch", "callId": "call-2", "status": "completed"},
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            context = prepare_research_run(
+                workspace,
+                conversation_id="conversation-effects",
+                run_id="run-effects",
+                prompt="Track side effects.",
+                model="deepseek-v4-flash",
+            )
+            record_research_run_progress(
+                workspace,
+                run_context=context,
+                step={
+                    "label": "调用研究工具 · file_write",
+                    "sideEffect": side_effect_receipt("file_write", call_id="call-1", status="started"),
+                },
+            )
+            saved = json.loads(
+                (workspace / ".science" / "runs" / context["sessionKey"] / context["runKey"] / "manifest.json")
+                .read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved["sideEffects"][0]["kind"], "write")
+            self.assertEqual(saved["sideEffects"][0]["status"], "started")
 
 
 if __name__ == "__main__":

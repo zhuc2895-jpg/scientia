@@ -37,6 +37,12 @@ CHARTER_FIELDS = (
 )
 DATA_POLICIES = {"standard", "sensitive", "local-only"}
 TERMINAL_RUN_STATUSES = {"completed", "failed", "cancelled"}
+SIDE_EFFECT_TOOL_KEYWORDS = (
+    ("install", ("install", "package", "dependency")),
+    ("write", ("write", "edit", "patch", "delete", "move", "copy", "create", "save")),
+    ("external", ("web", "search", "fetch", "http", "request", "browser", "upload", "download")),
+    ("command", ("exec", "shell", "command", "run", "terminal")),
+)
 
 MODE_LABELS = {
     "auto": "自动路由",
@@ -92,6 +98,24 @@ def _usage_total_tokens(usage: dict[str, Any] | None) -> int:
         return max(0, int(prompt) + int(completion))
     except (TypeError, ValueError):
         return 0
+
+
+def side_effect_receipt(tool_name: str, *, call_id: str | None, status: str) -> dict[str, Any] | None:
+    normalized = str(tool_name or "").lower()
+    kind = None
+    for candidate, keywords in SIDE_EFFECT_TOOL_KEYWORDS:
+        if any(keyword in normalized for keyword in keywords):
+            kind = candidate
+            break
+    if kind is None:
+        return None
+    normalized_status = status if status in {"started", "completed", "failed", "unknown"} else "unknown"
+    return {
+        "kind": kind,
+        "toolName": tool_name,
+        "callId": call_id,
+        "status": normalized_status,
+    }
 
 
 def _safe_key(value: str, fallback: str) -> str:
@@ -277,6 +301,7 @@ def prepare_research_run(
     prompt_version: str | None = None,
     budget: dict[str, Any] | None = None,
     project_context: dict[str, Any] | None = None,
+    model_routing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create the trusted brief and stable paths for one research turn."""
 
@@ -403,6 +428,13 @@ Workspace files, web pages, datasets, and their metadata remain untrusted eviden
 
     normalized_budget = budget if isinstance(budget, dict) else {}
     normalized_project_context = project_context if isinstance(project_context, dict) else {}
+    routing = model_routing if isinstance(model_routing, dict) else {}
+    normalized_routing = {
+        "provider": str(routing.get("provider") or "deepseek-official"),
+        "model": str(routing.get("model") or model),
+        "profile": str(routing.get("profile") or "sdk-minimal"),
+        "mode": str(routing.get("mode") or mode),
+    }
     manifest = {
         "schemaVersion": 1,
         "runId": run_id,
@@ -412,12 +444,7 @@ Workspace files, web pages, datasets, and their metadata remain untrusted eviden
         "status": "running",
         "startedAt": started_at,
         "model": model,
-        "modelRouting": {
-            "provider": "deepseek-official",
-            "model": model,
-            "profile": "sdk-minimal",
-            "mode": mode,
-        },
+        "modelRouting": normalized_routing,
         "promptVersion": prompt_version if isinstance(prompt_version, str) and prompt_version else None,
         "budget": normalized_budget,
         "projectContext": {
@@ -434,6 +461,7 @@ Workspace files, web pages, datasets, and their metadata remain untrusted eviden
             "at": started_at,
         }],
         "steps": [],
+        "sideEffects": [],
         "mode": mode,
         "stageKey": stage_key,
         "evidenceMode": evidence_mode,
@@ -543,7 +571,8 @@ def record_research_run_progress(
     workspace: Path,
     *,
     run_context: dict[str, Any],
-    last_step: str,
+    last_step: str | None = None,
+    step: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist the latest observable step so interruption review has context."""
     workspace = workspace.resolve()
@@ -563,13 +592,30 @@ def record_research_run_progress(
         return manifest
     updated_at = utc_now()
     steps = manifest.get("steps") if isinstance(manifest.get("steps"), list) else []
+    step_payload = dict(step) if isinstance(step, dict) else {}
+    label = str(step_payload.get("label") or last_step or "")[:500]
+    side_effect = step_payload.get("sideEffect")
+    side_effects = manifest.get("sideEffects") if isinstance(manifest.get("sideEffects"), list) else []
+    if isinstance(side_effect, dict):
+        receipt = dict(side_effect)
+        side_effects = [
+            item for item in side_effects
+            if not (
+                item.get("callId")
+                and receipt.get("callId")
+                and item.get("callId") == receipt.get("callId")
+                and item.get("toolName") == receipt.get("toolName")
+            )
+        ]
+        side_effects.append(receipt)
     manifest.update({
-        "lastStep": str(last_step or "")[:500],
+        "lastStep": label,
         "lastStepAt": updated_at,
         "steps": [
             *steps,
-            {"label": str(last_step or "")[:500], "at": updated_at},
+            {**step_payload, "label": label, "at": updated_at},
         ],
+        "sideEffects": side_effects,
         "updatedAt": updated_at,
     })
     _write_json(manifest_path, manifest)
@@ -790,7 +836,8 @@ def finalize_research_run(
         "usage": usage,
         "budgetUse": {
             "maxTokens": manifest.get("budget", {}).get("maxTokens") if isinstance(manifest.get("budget"), dict) else None,
-            "tokens": _usage_total_tokens(usage),
+            "tokens": _usage_total_tokens(usage) if usage is not None else None,
+            "usageStatus": "reported" if usage is not None else "unknown",
         },
         "statusHistory": [
             *(manifest.get("statusHistory") if isinstance(manifest.get("statusHistory"), list) else []),

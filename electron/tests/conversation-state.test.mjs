@@ -5,13 +5,14 @@ import {
   archiveRecoveredRunForContinuation,
   buildRunContinuationPrompt,
   canContinueRecoveredRun,
+  cancelRecoveredRun,
   conversationSnapshot,
   markRunInterrupted,
+  markRunWaitingForCheckpoint,
   normalizeConversation,
   reconcileRunManifest,
   prepareConversationForNextRun,
   recoverInterruptedRuns,
-  terminateRecoveredRun,
 } from '../../app/conversation-state.js';
 
 test('restart recovery marks a running message needs-review and preserves its run association', () => {
@@ -211,7 +212,16 @@ test('continuation brief carries manifest context without asking to replay side 
       status: 'running',
       recoveryStatus: 'needs-review',
       manifestPath: '.science/runs/conversation-5/run-5/manifest.json',
-      manifest: { status: 'running', lastStep: 'Searching literature' },
+      manifest: {
+        status: 'running',
+        lastStep: 'Searching literature',
+        sideEffects: [{
+          kind: 'write',
+          toolName: 'file_write',
+          callId: 'call-1',
+          status: 'completed',
+        }],
+      },
     },
   };
 
@@ -223,6 +233,7 @@ test('continuation brief carries manifest context without asking to replay side 
   assert.match(prompt, /Partial evidence summary/);
   assert.match(prompt, /Do not repeat completed tool actions/);
   assert.match(prompt, /Never automatically replay file writes, installs, or external calls/);
+  assert.match(prompt, /\[completed\] write · file_write · call-1/);
 });
 
 test('a normal new run cannot replace an unresolved recovered run', () => {
@@ -246,7 +257,7 @@ test('a normal new run cannot replace an unresolved recovered run', () => {
   }), /显式继续/);
 });
 
-test('continuation requires a successfully loaded manifest', () => {
+test('continuation requires either a manifest or a recorded manifest error', () => {
   const base = {
     id: 'conversation-7',
     messages: [{ id: 'assistant-7', role: 'assistant', status: 'needs-review' }],
@@ -262,7 +273,7 @@ test('continuation requires a successfully loaded manifest', () => {
   assert.equal(canContinueRecoveredRun({
     ...base,
     activeRun: { ...base.activeRun, manifestError: 'manifest unavailable' },
-  }), false);
+  }), true);
   assert.equal(canContinueRecoveredRun({
     ...base,
     activeRun: { ...base.activeRun, manifest: { status: 'running' } },
@@ -280,38 +291,62 @@ test('conversation normalization materializes an explicit active source set', ()
   assert.deepEqual(normalized.activeSourceIds, ['source-a', 'source-b']);
 });
 
-test('terminating an interrupted run archives it as cancelled and frees the conversation', () => {
+test('cancelling an interrupted run archives it as cancelled and frees the conversation', () => {
   const conversation = {
-    id: 'conversation-terminated',
-    title: 'Terminate interrupted run',
+    id: 'conversation-cancelled',
+    title: 'Cancel interrupted run',
     messages: [{
-      id: 'assistant-terminated',
+      id: 'assistant-cancelled',
       role: 'assistant',
       content: 'Partial result',
       status: 'needs-review',
-      runId: 'run-terminated',
+      runId: 'run-cancelled',
     }],
     activeRun: {
-      runId: 'run-terminated',
-      assistantId: 'assistant-terminated',
+      runId: 'run-cancelled',
+      assistantId: 'assistant-cancelled',
       status: 'interrupted',
       recoveryStatus: 'needs-review',
-      manifestPath: '.science/runs/conversation-terminated/run-terminated/manifest.json',
+      manifestPath: '.science/runs/conversation-cancelled/run-cancelled/manifest.json',
       manifest: { status: 'interrupted' },
     },
     activities: [],
   };
 
-  const terminated = terminateRecoveredRun(conversation, {
-    terminatedAt: '2026-11-22T03:00:00.000Z',
+  const cancelled = cancelRecoveredRun(conversation, {
+    cancelledAt: '2026-11-22T03:00:00.000Z',
   });
 
-  assert.equal(terminated.activeRun, null);
-  assert.equal(terminated.messages[0].status, 'cancelled');
-  assert.equal(terminated.recoveredRuns[0].status, 'cancelled');
-  assert.equal(terminated.recoveredRuns[0].resolution, 'terminated');
-  assert.equal(terminated.recoveredRuns[0].finishedAt, '2026-11-22T03:00:00.000Z');
+  assert.equal(cancelled.activeRun, null);
+  assert.equal(cancelled.messages[0].status, 'cancelled');
+  assert.equal(cancelled.recoveredRuns[0].status, 'cancelled');
+  assert.equal(cancelled.recoveredRuns[0].resolution, 'cancelled');
+  assert.equal(cancelled.recoveredRuns[0].finishedAt, '2026-11-22T03:00:00.000Z');
   assert.equal(conversation.activeRun.status, 'interrupted');
+});
+
+test('an interrupted run without a manifest can still be explicitly continued with an unknown-side-effect warning', () => {
+  const conversation = {
+    id: 'conversation-missing-manifest',
+    messages: [{
+      id: 'assistant-missing',
+      role: 'assistant',
+      status: 'needs-review',
+      content: 'Partial output',
+    }],
+    activeRun: {
+      runId: 'run-missing',
+      assistantId: 'assistant-missing',
+      status: 'interrupted',
+      recoveryStatus: 'needs-review',
+      manifestError: 'manifest missing',
+    },
+  };
+
+  assert.equal(canContinueRecoveredRun(conversation), true);
+  const prompt = buildRunContinuationPrompt(conversation, 'assistant-missing');
+  assert.match(prompt, /Run Manifest unavailable/);
+  assert.match(prompt, /Treat all prior side effects as unknown/);
 });
 
 test('restart recovery treats a waiting checkpoint as an interrupted unfinished run', () => {
@@ -358,4 +393,24 @@ test('marking a live run interrupted preserves its identity and recovery control
   assert.equal(interrupted.activeRun.recoveryStatus, 'needs-review');
   assert.equal(interrupted.messages[0].status, 'needs-review');
   assert.equal(interrupted.activities[0].status, 'done');
+});
+
+test('marking a live run as waiting for a Checkpoint keeps the same run identity', () => {
+  const conversation = {
+    id: 'conversation-checkpoint',
+    messages: [{ id: 'assistant-checkpoint', role: 'assistant', status: 'running', runId: 'run-checkpoint' }],
+    activeRun: { runId: 'run-checkpoint', assistantId: 'assistant-checkpoint', status: 'running' },
+    activities: [],
+  };
+
+  const waiting = markRunWaitingForCheckpoint(conversation, {
+    checkpoint: { id: 'checkpoint-1', type: 'user-requested' },
+    manifestPath: '.science/runs/conversation-checkpoint/run-checkpoint/manifest.json',
+    at: '2026-11-22T06:00:00.000Z',
+  });
+
+  assert.equal(waiting.activeRun.status, 'waiting-checkpoint');
+  assert.equal(waiting.activeRun.checkpoint.id, 'checkpoint-1');
+  assert.equal(waiting.activeRun.manifestPath, '.science/runs/conversation-checkpoint/run-checkpoint/manifest.json');
+  assert.equal(waiting.messages[0].status, 'waiting-checkpoint');
 });
