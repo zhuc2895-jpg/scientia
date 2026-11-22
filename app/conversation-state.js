@@ -100,6 +100,7 @@ export function recoverInterruptedRuns(conversations, { recoveredAt = new Date()
 export function markRunInterrupted(conversation, {
   interruptedAt = new Date().toISOString(),
   statusText = 'Research Run 已中断，需要复核后可继续',
+  manifestError = null,
 } = {}) {
   const interrupted = normalizeConversation(conversation);
   if (!interrupted.activeRun) throw new Error('当前会话没有可中断的 Research Run。');
@@ -109,6 +110,7 @@ export function markRunInterrupted(conversation, {
     status: 'interrupted',
     recoveryStatus: 'needs-review',
     interruptedAt,
+    ...(manifestError ? { manifestError: String(manifestError) } : {}),
   };
   if (message) {
     message.status = 'needs-review';
@@ -307,14 +309,16 @@ Review the recorded progress and continue from the earliest safe point. Do not r
 }
 
 export function buildRunReplayGuard(conversation) {
-  const receipts = Array.isArray(conversation?.activeRun?.manifest?.sideEffects)
-    ? conversation.activeRun.manifest.sideEffects.map((effect) => ({ ...effect }))
+  const manifest = conversation?.activeRun?.manifest || null;
+  const receipts = Array.isArray(manifest?.sideEffects)
+    ? manifest.sideEffects.map((effect) => ({ ...effect }))
     : [];
-  const blockedTools = [...new Set(receipts
+  const failClosed = !manifest || receipts.some((effect) => effect.status !== 'failed');
+  const blockedTools = failClosed ? ['*'] : [...new Set(receipts
     .filter((effect) => effect.status !== 'failed')
     .map((effect) => effect.toolName)
     .filter((toolName) => typeof toolName === 'string' && toolName.trim()))];
-  return { blockedTools, receipts };
+  return { failClosed, blockedTools, receipts };
 }
 
 export function canContinueRecoveredRun(conversation) {

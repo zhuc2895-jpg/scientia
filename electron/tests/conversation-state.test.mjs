@@ -252,13 +252,23 @@ test('continuation replay guard blocks uncertain side-effect tools at the tool b
   });
 
   assert.deepEqual(guard, {
-    blockedTools: ['file_write', 'web_fetch'],
+    failClosed: true,
+    blockedTools: ['*'],
     receipts: [
       { kind: 'write', toolName: 'file_write', callId: 'call-1', status: 'started' },
       { kind: 'external', toolName: 'web_fetch', callId: 'call-2', status: 'unknown' },
       { kind: 'write', toolName: 'file_write', callId: 'call-3', status: 'completed' },
     ],
   });
+});
+
+test('continuation without a manifest fails closed for side-effect approvals', () => {
+  const guard = buildRunReplayGuard({
+    activeRun: { manifestError: 'manifest unavailable' },
+  });
+
+  assert.equal(guard.failClosed, true);
+  assert.deepEqual(guard.blockedTools, ['*']);
 });
 
 test('a normal new run cannot replace an unresolved recovered run', () => {
@@ -411,12 +421,14 @@ test('marking a live run interrupted preserves its identity and recovery control
 
   const interrupted = markRunInterrupted(conversation, {
     interruptedAt: '2026-11-22T05:00:00.000Z',
+    manifestError: 'manifest unavailable',
   });
 
   assert.equal(interrupted.activeRun.runId, 'run-live');
   assert.equal(interrupted.activeRun.status, 'interrupted');
   assert.equal(interrupted.activeRun.recoveryStatus, 'needs-review');
   assert.equal(interrupted.messages[0].status, 'needs-review');
+  assert.equal(interrupted.activeRun.manifestError, 'manifest unavailable');
   assert.equal(interrupted.activities[0].status, 'done');
 });
 

@@ -32,10 +32,12 @@ function createRun(repository, overrides = {}) {
     runId: 'run-1',
     conversationId: 'conversation-1',
     manifestPath: '.science/runs/conversation-1/run-1/manifest.json',
-    modelRouting: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
-    promptVersion: 'sha256:abc123',
-    budget: { maxTokens: 49152 },
-    projectContext: { projectId: 'scientia-default-project', stageKey: 'evidence' },
+    auditMetadata: {
+      modelRouting: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      promptVersion: 'sha256:abc123',
+      budget: { maxTokens: 49152 },
+      projectContext: { projectId: 'scientia-default-project', stageKey: 'evidence' },
+    },
     createdAt: '2026-11-17T00:00:00.000Z',
     ...overrides,
   });

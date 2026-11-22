@@ -15,7 +15,7 @@ BRIDGE = ROOT / "science_agent" / "bridge.py"
 PATCH = ROOT / "science_agent" / "harness.patch.yml"
 
 from science_agent.research_runtime import verified_claim_records
-from science_agent.bridge import summarise_notification
+from science_agent.bridge import answer_approval_request, summarise_notification
 
 
 class BridgeSmokeTests(unittest.TestCase):
@@ -291,6 +291,29 @@ class BridgeSmokeTests(unittest.TestCase):
 
 
 class BridgePromptEvidenceTests(unittest.TestCase):
+    def test_approval_request_for_blocked_tool_is_rejected(self) -> None:
+        responses = []
+
+        class Client:
+            def respond(self, request_id, result):
+                responses.append((request_id, result))
+
+        incoming = SimpleNamespace(
+            id="approval-1",
+            method="approval/request",
+            payload={"toolName": "file_write"},
+        )
+
+        outcome = answer_approval_request(
+            Client(),
+            {"failClosed": True, "blockedTools": ["*"]},
+            incoming,
+            lambda _message: None,
+        )
+
+        self.assertEqual(outcome, "rejected")
+        self.assertEqual(responses, [("approval-1", {"outcome": "rejected"})])
+
     def test_tool_notifications_retain_call_identity_for_side_effect_receipts(self) -> None:
         notification = SimpleNamespace(
             method="session.event",

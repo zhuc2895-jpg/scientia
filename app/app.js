@@ -1541,7 +1541,7 @@ async function interruptRun(event) {
   state.activeRun = null;
   if (conversation) void persistConversation(conversation);
   renderAll();
-  showToast(event?.message || 'Research Run 已中断，可从当前记录继续或终止。', 6000);
+  showToast(event?.message || 'Research Run 已中断，可从当前记录继续或取消。', 6000);
   if (!conversation || !state.config?.workspace) return;
   try {
     const recovery = await bridge.recoverRun({
@@ -1556,14 +1556,13 @@ async function interruptRun(event) {
       renderAll();
     }
   } catch (error) {
-    conversation.activeRun = {
-      ...(conversation.activeRun || {}),
+    conversation = markRunInterrupted(conversation, {
+      interruptedAt,
       runId: run.runId,
       assistantId: run.assistantId,
-      status: 'interrupted',
-      recoveryStatus: 'needs-review',
       manifestError: error.message || '无法读取 Run Manifest。',
-    };
+    });
+    state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
     await persistConversation(conversation);
     renderAll();
   }
@@ -1775,7 +1774,7 @@ async function continueRecoveredRun(messageId) {
   });
 }
 
-async function cancelInterruptedRun() {
+async function cancelRunAwaitingResolution() {
   const conversation = activeConversation();
   const run = conversation?.activeRun;
   if (!conversation || !run || !isRunAwaitingResolution(run.status)) {
@@ -2344,7 +2343,7 @@ function bindEvents() {
     }
     const cancelRun = event.target.closest('[data-cancel-run]');
     if (cancelRun) {
-      await cancelInterruptedRun();
+      await cancelRunAwaitingResolution();
       return;
     }
     const openArtifact = event.target.closest('[data-open-artifact]');

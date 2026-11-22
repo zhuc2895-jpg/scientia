@@ -151,20 +151,11 @@ export function createResearchRunRecord({
   status = 'queued',
   createdAt = new Date().toISOString(),
   manifestPath = null,
-  auditMetadata,
-  modelRouting = {},
-  promptVersion = null,
-  budget = {},
-  projectContext = {},
+  auditMetadata = {},
   continuationOfRunId = null,
 } = {}) {
   if (!isResearchRunStatus(status)) throw new Error('Research Run 状态无效。');
-  const audit = createRunAuditMetadata(auditMetadata || {
-    modelRouting,
-    promptVersion,
-    budget,
-    projectContext,
-  });
+  const audit = createRunAuditMetadata(auditMetadata);
   return {
     runId: requiredIdentifier(runId, 'Research Run ID '),
     conversationId: requiredIdentifier(conversationId, 'Conversation ID '),
@@ -197,10 +188,6 @@ export function transitionResearchRun(run, nextStatus, {
   checkpoint,
   usage,
   error,
-  budget,
-  modelRouting,
-  promptVersion,
-  projectContext,
   auditMetadata,
   metadata,
 } = {}) {
@@ -225,13 +212,6 @@ export function transitionResearchRun(run, nextStatus, {
   if (usage !== undefined) next.usage = usage;
   if (auditMetadata !== undefined) {
     Object.assign(next, mergeRunAuditMetadata(run, auditMetadata));
-  } else if (budget !== undefined || modelRouting !== undefined || promptVersion !== undefined || projectContext !== undefined) {
-    Object.assign(next, createRunAuditMetadata({
-      modelRouting: modelRouting === undefined ? run.modelRouting : modelRouting,
-      promptVersion: promptVersion === undefined ? run.promptVersion : promptVersion,
-      budget: budget === undefined ? run.budget : budget,
-      projectContext: projectContext === undefined ? run.projectContext : projectContext,
-    }));
   }
   if (error !== undefined) next.error = error;
   if (metadata && typeof metadata === 'object') next.metadata = { ...(run.metadata || {}), ...metadata };

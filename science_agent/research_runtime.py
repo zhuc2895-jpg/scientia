@@ -108,7 +108,16 @@ def _usage_has_token_fields(usage: dict[str, Any] | None) -> bool:
         "input_tokens", "inputTokens", "completion_tokens", "completionTokens",
         "output_tokens", "outputTokens",
     )
-    return any(key in usage for key in keys)
+    for key in keys:
+        value = usage.get(key)
+        if value is None or value == "":
+            continue
+        try:
+            if int(value) >= 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def side_effect_receipt(tool_name: str, *, call_id: str | None, status: str) -> dict[str, Any] | None:
@@ -131,7 +140,9 @@ def side_effect_receipt(tool_name: str, *, call_id: str | None, status: str) -> 
 
 def approval_outcome_for_tool(replay_guard: dict[str, Any] | None, tool_name: str) -> str:
     blocked = replay_guard.get("blockedTools") if isinstance(replay_guard, dict) else []
-    if isinstance(blocked, list) and tool_name in blocked:
+    if isinstance(replay_guard, dict) and replay_guard.get("failClosed") is True:
+        return "rejected"
+    if isinstance(blocked, list) and ("*" in blocked or tool_name in blocked):
         return "rejected"
     return "allowed-once"
 

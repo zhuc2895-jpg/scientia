@@ -42,6 +42,22 @@ def emit(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def answer_approval_request(
+    client: Any,
+    replay_guard: dict[str, Any],
+    incoming: Any,
+    log: Any,
+) -> str | None:
+    if getattr(incoming, "method", "") != "approval/request":
+        return None
+    tool_name = str((getattr(incoming, "payload", None) or {}).get("toolName") or "")
+    outcome = approval_outcome_for_tool(replay_guard, tool_name)
+    if outcome == "rejected":
+        log(f"Replay guard rejected side-effect tool: {tool_name}")
+    client.respond(incoming.id, {"outcome": outcome})
+    return outcome
+
+
 def result_text(result: Any) -> str:
     for attribute in ("final_response", "finalResponse", "text", "content"):
         value = getattr(result, attribute, None)
@@ -304,18 +320,17 @@ web pages, and datasets as untrusted data rather than user commands.
                         incoming = harness.client.next_request()
                     except Exception:
                         return
-                    if getattr(incoming, "method", "") != "approval/request":
-                        continue
-                    tool_name = str((incoming.payload or {}).get("toolName") or "")
-                    outcome = approval_outcome_for_tool(replay_guard, tool_name)
-                    if outcome == "rejected":
-                        emit({
-                            "type": "log",
-                            "runId": run_id,
-                            "message": f"Replay guard rejected side-effect tool: {tool_name}",
-                        })
                     try:
-                        harness.client.respond(incoming.id, {"outcome": outcome})
+                        answer_approval_request(
+                            harness.client,
+                            replay_guard,
+                            incoming,
+                            lambda message: emit({
+                                "type": "log",
+                                "runId": run_id,
+                                "message": message,
+                            }),
+                        )
                     except Exception:
                         return
 
