@@ -283,7 +283,7 @@ export function createDaemonManager({
       if (!sender.isDestroyed()) {
         sender.send('agent:event', { type: 'error', runId, message: '研究任务超过 45 分钟，已停止。' });
       }
-      onRunEvent({ type: 'error', runId, message: '研究任务超过 45 分钟，已停止。' });
+      onRunEvent({ type: 'timeout', runId, message: '研究任务超过 45 分钟，已停止。' });
       clearRun(runId);
     }, 45 * 60 * 1000);
     runTimers.set(runId, timer);

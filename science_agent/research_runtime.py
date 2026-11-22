@@ -567,7 +567,7 @@ def record_research_run_progress(
         "lastStep": str(last_step or "")[:500],
         "lastStepAt": updated_at,
         "steps": [
-            *steps[-199:],
+            *steps,
             {"label": str(last_step or "")[:500], "at": updated_at},
         ],
         "updatedAt": updated_at,

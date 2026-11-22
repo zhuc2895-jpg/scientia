@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createDaemonManager } from './runtime.js';
 import { openProductRepository } from './product-repository.js';
 import { createAppLifecycle } from './app-lifecycle.js';
-import { cancelRunManifest, recoverRunManifest } from './run-recovery.js';
+import { cancelRunManifest, failRunManifest, recoverRunManifest } from './run-recovery.js';
 import { captureSecretFromUser } from './native-secret-input.js';
 import { createImportAuthorizer } from './import-authorizer.js';
 import { resolveWorkspaceEntry } from './workspace-paths.js';
@@ -991,6 +991,26 @@ function persistRuntimeRunEvent(event) {
         checkpoint: event.checkpoint || null,
         usage: event.usage || null,
         manifestPath: event.run?.manifestPath || null,
+      });
+      return;
+    }
+    if (event.type === 'timeout') {
+      const run = productRepository.getResearchRun(event.runId);
+      const workspace = productRepository.getActiveResearchWorkspacePath();
+      if (run && workspace) {
+        void failRunManifest({
+          workspace,
+          conversationId: run.conversationId,
+          runId: event.runId,
+          error: event.message || 'Research Run timed out.',
+        }).catch((error) => {
+          if (error?.code !== 'ENOENT') console.error('[science-agent] Run Manifest timeout update failed:', error);
+        });
+      }
+      productRepository.transitionResearchRun({
+        runId: event.runId,
+        status: 'failed',
+        error: event.message || 'Research Run timed out.',
       });
       return;
     }

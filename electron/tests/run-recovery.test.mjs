@@ -7,6 +7,7 @@ import test from 'node:test';
 
 import {
   cancelRunManifest,
+  failRunManifest,
   readRunManifest,
   recoverRunManifest,
 } from '../run-recovery.js';
@@ -89,5 +90,32 @@ test('terminating an interrupted run records a cancelled manifest', async (t) =>
   assert.equal(result.manifest.status, 'cancelled');
   assert.equal(result.manifest.finishedAt, '2026-11-17T01:10:00.000Z');
   assert.equal(result.manifest.resolution, 'terminated');
+  assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: 0 });
+});
+
+test('a timed-out run gets a terminal failed manifest with budget use', async (t) => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-recovery-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const runDirectory = path.join(workspace, '.science', 'runs', 'conversation-1', 'run-1');
+  mkdirSync(runDirectory, { recursive: true });
+  writeFileSync(path.join(runDirectory, 'manifest.json'), JSON.stringify({
+    runId: 'run-1',
+    conversationId: 'conversation-1',
+    status: 'running',
+    startedAt: '2026-11-17T00:00:00.000Z',
+    budget: { maxTokens: 49152 },
+  }), 'utf8');
+
+  const result = await failRunManifest({
+    workspace,
+    conversationId: 'conversation-1',
+    runId: 'run-1',
+    failedAt: '2026-11-17T01:15:00.000Z',
+    error: 'Run timed out.',
+  });
+
+  assert.equal(result.manifest.status, 'failed');
+  assert.equal(result.manifest.finishedAt, '2026-11-17T01:15:00.000Z');
+  assert.equal(result.manifest.error, 'Run timed out.');
   assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: 0 });
 });

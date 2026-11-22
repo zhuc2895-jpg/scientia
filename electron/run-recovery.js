@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { isTerminalResearchRun, isUnfinishedResearchRun } from '../app/research-run.js';
+
 function safeIdentifier(value, label) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) {
     throw new Error(`${label}无效。`);
@@ -53,7 +55,7 @@ export async function recoverRunManifest({
   recoveredAt = new Date().toISOString(),
 }) {
   const recovered = await readRunManifest({ workspace, conversationId, runId });
-  if (!['queued', 'running', 'waiting-checkpoint'].includes(recovered.manifest.status)) return recovered;
+  if (!isUnfinishedResearchRun(recovered.manifest.status)) return recovered;
   const manifest = {
     ...recovered.manifest,
     status: 'interrupted',
@@ -76,7 +78,7 @@ export async function cancelRunManifest({
   reason = 'User terminated the interrupted Research Run.',
 }) {
   const current = await readRunManifest({ workspace, conversationId, runId });
-  if (['completed', 'failed', 'cancelled'].includes(current.manifest.status)) return current;
+  if (isTerminalResearchRun(current.manifest.status)) return current;
   const manifest = {
     ...current.manifest,
     status: 'cancelled',
@@ -91,6 +93,33 @@ export async function cancelRunManifest({
     statusHistory: [
       ...(Array.isArray(current.manifest.statusHistory) ? current.manifest.statusHistory : []),
       { status: 'cancelled', at: cancelledAt },
+    ],
+  };
+  return writeRunManifest({ workspace, conversationId, runId, manifest });
+}
+
+export async function failRunManifest({
+  workspace,
+  conversationId,
+  runId,
+  failedAt = new Date().toISOString(),
+  error = 'Research Run failed before finalization.',
+}) {
+  const current = await readRunManifest({ workspace, conversationId, runId });
+  if (isTerminalResearchRun(current.manifest.status)) return current;
+  const manifest = {
+    ...current.manifest,
+    status: 'failed',
+    finishedAt: failedAt,
+    updatedAt: failedAt,
+    error,
+    budgetUse: current.manifest.budgetUse || {
+      maxTokens: current.manifest.budget?.maxTokens || null,
+      tokens: 0,
+    },
+    statusHistory: [
+      ...(Array.isArray(current.manifest.statusHistory) ? current.manifest.statusHistory : []),
+      { status: 'failed', at: failedAt },
     ],
   };
   return writeRunManifest({ workspace, conversationId, runId, manifest });
