@@ -46,6 +46,7 @@ class BridgeSmokeTests(unittest.TestCase):
                             "provider": kwargs.get("provider"),
                             "profile": kwargs.get("profile"),
                             "model": kwargs.get("model"),
+                            "approvalRequests": kwargs.get("approval_requests"),
                         }), encoding="utf-8")
 
                     def __enter__(self):
@@ -105,6 +106,7 @@ class BridgeSmokeTests(unittest.TestCase):
                     "model": "route-model",
                     "mode": "literature",
                 },
+                "replayGuard": {"blockedTools": ["file_write"], "receipts": []},
                 "stageKey": "evidence",
                 "activeSources": [{
                     "id": "source-1",
@@ -190,6 +192,7 @@ class BridgeSmokeTests(unittest.TestCase):
                 "provider": "local-provider",
                 "profile": "custom-profile",
                 "model": "smoke-model",
+                "approvalRequests": True,
             })
             manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "completed")

@@ -20,10 +20,12 @@ import {
 import { sourceCheckpointPrompt } from './checkpoint-presentation.js';
 import {
   buildRunContinuationPrompt,
+  buildRunReplayGuard,
   cancelRecoveredRun,
   canContinueRecoveredRun,
   conversationSnapshot,
   markRunInterrupted,
+  markRunRunning,
   markRunWaitingForCheckpoint,
   prepareConversationForNextRun,
   reconcileRunManifest,
@@ -1603,13 +1605,18 @@ function handleAgentEvent(event) {
   }
   if (event.type === 'ready') {
     if (conversation?.activeRun?.runId === run.runId) {
-      conversation.activeRun.status = 'running';
-      conversation.activeRun.startedAt = conversation.activeRun.startedAt || nowISO();
+      conversation = markRunRunning(conversation, {
+        startedAt: nowISO(),
+        statusText: 'Harness 已连接，正在执行研究',
+      });
+      state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
     }
-    if (message) message.statusText = 'Harness 已连接，正在执行研究';
     const active = conversation?.activities.find((activity) => activity.status === 'active');
     if (active) active.label = 'Harness 工具循环正在执行';
-    if (message) $('.message-status span:last-child', els.messages)?.replaceChildren(document.createTextNode(message.statusText));
+    const runningMessage = conversation?.messages.find((item) => item.id === run.assistantId);
+    if (runningMessage) {
+      $('.message-status span:last-child', els.messages)?.replaceChildren(document.createTextNode(runningMessage.statusText));
+    }
     renderTimeline();
     return;
   }
@@ -1678,6 +1685,7 @@ async function sendResearchTask({ promptOverride = null, displayContent = null, 
   const createdAt = nowISO();
   const userContent = text || '请先检查我附上的研究资料，并告诉我下一步最可靠的处理方式。';
   const continuationOfRunId = continuation ? conversation.activeRun?.runId || null : null;
+  const replayGuard = continuation ? buildRunReplayGuard(conversation) : null;
 
   try {
     conversation = prepareConversationForNextRun(conversation, { continuedAt: createdAt, nextRunId: runId, continuation });
@@ -1737,6 +1745,7 @@ async function sendResearchTask({ promptOverride = null, displayContent = null, 
       evidenceMode: state.evidenceMode,
       mode: researchMode,
       continuationOfRunId,
+      replayGuard,
     });
   } catch (error) {
     failRun({ message: error.message || '无法启动Research Run。' });

@@ -272,6 +272,9 @@ export function createDaemonManager({
       projectContext: payload.projectContext && typeof payload.projectContext === 'object'
         ? payload.projectContext
         : {},
+      replayGuard: payload.replayGuard && typeof payload.replayGuard === 'object'
+        ? payload.replayGuard
+        : null,
       evidenceMode: payload.evidenceMode !== false,
       mode,
       projectId: typeof payload.projectId === 'string' ? payload.projectId : '',

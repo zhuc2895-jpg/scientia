@@ -13,6 +13,7 @@ from science_agent.research_runtime import (
     finalize_research_run,
     prepare_research_run,
     record_research_run_progress,
+    approval_outcome_for_tool,
     side_effect_receipt,
 )
 
@@ -846,6 +847,41 @@ class ResearchRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(saved["sideEffects"][0]["kind"], "write")
             self.assertEqual(saved["sideEffects"][0]["status"], "started")
+
+    def test_empty_usage_is_recorded_as_unknown_instead_of_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            context = prepare_research_run(
+                workspace,
+                conversation_id="conversation-unknown-usage",
+                run_id="run-unknown-usage",
+                prompt="Record unknown usage.",
+                model="deepseek-v4-flash",
+                budget={"maxTokens": 1000},
+            )
+            finalize_research_run(
+                workspace,
+                run_context=context,
+                result_text="Completed. Limitation: usage metadata was unavailable.",
+                prompt="Record unknown usage.",
+                usage={},
+            )
+
+            saved = json.loads(
+                (workspace / ".science" / "runs" / context["sessionKey"] / context["runKey"] / "manifest.json")
+                .read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved["budgetUse"], {
+                "maxTokens": 1000,
+                "tokens": None,
+                "usageStatus": "unknown",
+            })
+
+    def test_replay_guard_rejects_only_tools_with_uncertain_receipts(self) -> None:
+        guard = {"blockedTools": ["file_write", "web_fetch"]}
+        self.assertEqual(approval_outcome_for_tool(guard, "file_write"), "rejected")
+        self.assertEqual(approval_outcome_for_tool(guard, "web_fetch"), "rejected")
+        self.assertEqual(approval_outcome_for_tool(guard, "data_analysis"), "allowed-once")
 
 
 if __name__ == "__main__":

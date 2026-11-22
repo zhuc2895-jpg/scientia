@@ -100,6 +100,17 @@ def _usage_total_tokens(usage: dict[str, Any] | None) -> int:
         return 0
 
 
+def _usage_has_token_fields(usage: dict[str, Any] | None) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    keys = (
+        "total_tokens", "totalTokens", "tokens", "prompt_tokens", "promptTokens",
+        "input_tokens", "inputTokens", "completion_tokens", "completionTokens",
+        "output_tokens", "outputTokens",
+    )
+    return any(key in usage for key in keys)
+
+
 def side_effect_receipt(tool_name: str, *, call_id: str | None, status: str) -> dict[str, Any] | None:
     normalized = str(tool_name or "").lower()
     kind = None
@@ -116,6 +127,13 @@ def side_effect_receipt(tool_name: str, *, call_id: str | None, status: str) -> 
         "callId": call_id,
         "status": normalized_status,
     }
+
+
+def approval_outcome_for_tool(replay_guard: dict[str, Any] | None, tool_name: str) -> str:
+    blocked = replay_guard.get("blockedTools") if isinstance(replay_guard, dict) else []
+    if isinstance(blocked, list) and tool_name in blocked:
+        return "rejected"
+    return "allowed-once"
 
 
 def _safe_key(value: str, fallback: str) -> str:
@@ -836,8 +854,8 @@ def finalize_research_run(
         "usage": usage,
         "budgetUse": {
             "maxTokens": manifest.get("budget", {}).get("maxTokens") if isinstance(manifest.get("budget"), dict) else None,
-            "tokens": _usage_total_tokens(usage) if usage is not None else None,
-            "usageStatus": "reported" if usage is not None else "unknown",
+            "tokens": _usage_total_tokens(usage) if _usage_has_token_fields(usage) else None,
+            "usageStatus": "reported" if _usage_has_token_fields(usage) else "unknown",
         },
         "statusHistory": [
             *(manifest.get("statusHistory") if isinstance(manifest.get("statusHistory"), list) else []),

@@ -158,3 +158,25 @@ test('model routing records configured provider and profile instead of global co
     mode: 'auto',
   });
 });
+
+test('partial audit metadata updates preserve existing Project context', () => {
+  const run = runRecord({
+    auditMetadata: {
+      modelRouting: { provider: 'deepseek-official', model: 'old-model' },
+      promptVersion: 'sha256:old',
+      budget: { maxTokens: 1000 },
+      projectContext: { projectId: 'project-1', stageKey: 'evidence' },
+    },
+  });
+
+  const updated = transitionResearchRun(run, 'running', {
+    auditMetadata: {
+      modelRouting: { provider: 'local-provider', model: 'new-model' },
+    },
+  });
+
+  assert.deepEqual(updated.modelRouting, { provider: 'local-provider', model: 'new-model' });
+  assert.equal(updated.promptVersion, 'sha256:old');
+  assert.deepEqual(updated.budget, { maxTokens: 1000 });
+  assert.deepEqual(updated.projectContext, { projectId: 'project-1', stageKey: 'evidence' });
+});

@@ -65,6 +65,18 @@ export function createRunAuditMetadata({
   };
 }
 
+export function mergeRunAuditMetadata(existing = {}, patch = {}) {
+  const current = createRunAuditMetadata(existing);
+  return {
+    modelRouting: patch.modelRouting === undefined ? current.modelRouting : createRunAuditMetadata({ modelRouting: patch.modelRouting }).modelRouting,
+    promptVersion: patch.promptVersion === undefined ? current.promptVersion : createRunAuditMetadata({ promptVersion: patch.promptVersion }).promptVersion,
+    budget: patch.budget === undefined ? current.budget : createRunAuditMetadata({ budget: patch.budget }).budget,
+    projectContext: patch.projectContext === undefined
+      ? current.projectContext
+      : createRunAuditMetadata({ projectContext: patch.projectContext }).projectContext,
+  };
+}
+
 export function resolveModelRouting(config = {}, mode = 'auto') {
   const configuredProvider = typeof config.provider === 'string' && config.provider.trim()
     ? config.provider.trim()
@@ -212,7 +224,7 @@ export function transitionResearchRun(run, nextStatus, {
   if (checkpoint !== undefined) next.checkpoint = checkpoint;
   if (usage !== undefined) next.usage = usage;
   if (auditMetadata !== undefined) {
-    Object.assign(next, createRunAuditMetadata(auditMetadata));
+    Object.assign(next, mergeRunAuditMetadata(run, auditMetadata));
   } else if (budget !== undefined || modelRouting !== undefined || promptVersion !== undefined || projectContext !== undefined) {
     Object.assign(next, createRunAuditMetadata({
       modelRouting: modelRouting === undefined ? run.modelRouting : modelRouting,

@@ -973,6 +973,7 @@ async function cancelAgent(runId) {
 async function checkpointAgent(runId) {
   if (!runtimeManager) return { checkpointed: false };
   const result = await runtimeManager.checkpoint(runId);
+  if (!result.checkpointed) return result;
   const run = productRepository?.getResearchRun(runId);
   const workspace = productRepository?.getActiveResearchWorkspacePath();
   if (run && workspace) {

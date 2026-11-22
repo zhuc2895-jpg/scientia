@@ -4,10 +4,12 @@ import test from 'node:test';
 import {
   archiveRecoveredRunForContinuation,
   buildRunContinuationPrompt,
+  buildRunReplayGuard,
   canContinueRecoveredRun,
   cancelRecoveredRun,
   conversationSnapshot,
   markRunInterrupted,
+  markRunRunning,
   markRunWaitingForCheckpoint,
   normalizeConversation,
   reconcileRunManifest,
@@ -236,6 +238,29 @@ test('continuation brief carries manifest context without asking to replay side 
   assert.match(prompt, /\[completed\] write · file_write · call-1/);
 });
 
+test('continuation replay guard blocks uncertain side-effect tools at the tool boundary', () => {
+  const guard = buildRunReplayGuard({
+    activeRun: {
+      manifest: {
+        sideEffects: [
+          { kind: 'write', toolName: 'file_write', callId: 'call-1', status: 'started' },
+          { kind: 'external', toolName: 'web_fetch', callId: 'call-2', status: 'unknown' },
+          { kind: 'write', toolName: 'file_write', callId: 'call-3', status: 'completed' },
+        ],
+      },
+    },
+  });
+
+  assert.deepEqual(guard, {
+    blockedTools: ['file_write', 'web_fetch'],
+    receipts: [
+      { kind: 'write', toolName: 'file_write', callId: 'call-1', status: 'started' },
+      { kind: 'external', toolName: 'web_fetch', callId: 'call-2', status: 'unknown' },
+      { kind: 'write', toolName: 'file_write', callId: 'call-3', status: 'completed' },
+    ],
+  });
+});
+
 test('a normal new run cannot replace an unresolved recovered run', () => {
   const conversation = {
     id: 'conversation-6',
@@ -413,4 +438,22 @@ test('marking a live run as waiting for a Checkpoint keeps the same run identity
   assert.equal(waiting.activeRun.checkpoint.id, 'checkpoint-1');
   assert.equal(waiting.activeRun.manifestPath, '.science/runs/conversation-checkpoint/run-checkpoint/manifest.json');
   assert.equal(waiting.messages[0].status, 'waiting-checkpoint');
+});
+
+test('marking a queued run running is owned by conversation state', () => {
+  const conversation = {
+    id: 'conversation-running',
+    messages: [{ id: 'assistant-running', role: 'assistant', status: 'running', runId: 'run-running' }],
+    activeRun: { runId: 'run-running', assistantId: 'assistant-running', status: 'queued' },
+    activities: [],
+  };
+
+  const running = markRunRunning(conversation, {
+    startedAt: '2026-11-22T07:00:00.000Z',
+    statusText: 'Research Run is running',
+  });
+
+  assert.equal(running.activeRun.status, 'running');
+  assert.equal(running.activeRun.startedAt, '2026-11-22T07:00:00.000Z');
+  assert.equal(running.messages[0].statusText, 'Research Run is running');
 });

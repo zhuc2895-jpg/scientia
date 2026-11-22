@@ -56,27 +56,49 @@ export async function writeRunManifest({
   return { manifest, manifestPath: relativePath };
 }
 
+async function transitionRunManifest({
+  workspace,
+  conversationId,
+  runId,
+  status,
+  at,
+  shouldTransition = () => true,
+  patch = () => ({}),
+}) {
+  const current = await readRunManifest({ workspace, conversationId, runId });
+  if (!shouldTransition(current.manifest.status)) return current;
+  const manifest = {
+    ...current.manifest,
+    ...patch(current.manifest),
+    status,
+    updatedAt: at,
+    budgetUse: budgetUseOrUnknown(current.manifest),
+    statusHistory: [
+      ...(Array.isArray(current.manifest.statusHistory) ? current.manifest.statusHistory : []),
+      { status, at },
+    ],
+  };
+  return writeRunManifest({ workspace, conversationId, runId, manifest });
+}
+
 export async function recoverRunManifest({
   workspace,
   conversationId,
   runId,
   recoveredAt = new Date().toISOString(),
 }) {
-  const recovered = await readRunManifest({ workspace, conversationId, runId });
-  if (!isUnfinishedResearchRun(recovered.manifest.status)) return recovered;
-  const manifest = {
-    ...recovered.manifest,
+  return transitionRunManifest({
+    workspace,
+    conversationId,
+    runId,
     status: 'interrupted',
-    interruptedAt: recoveredAt,
-    updatedAt: recoveredAt,
-    recoveryReason: 'application-restart',
-    budgetUse: budgetUseOrUnknown(recovered.manifest),
-    statusHistory: [
-      ...(Array.isArray(recovered.manifest.statusHistory) ? recovered.manifest.statusHistory : []),
-      { status: 'interrupted', at: recoveredAt },
-    ],
-  };
-  return writeRunManifest({ workspace, conversationId, runId, manifest });
+    at: recoveredAt,
+    shouldTransition: isUnfinishedResearchRun,
+    patch: () => ({
+      interruptedAt: recoveredAt,
+      recoveryReason: 'application-restart',
+    }),
+  });
 }
 
 export async function cancelRunManifest({
@@ -86,22 +108,19 @@ export async function cancelRunManifest({
   cancelledAt = new Date().toISOString(),
   reason = 'User cancelled the interrupted Research Run.',
 }) {
-  const current = await readRunManifest({ workspace, conversationId, runId });
-  if (isTerminalResearchRun(current.manifest.status)) return current;
-  const manifest = {
-    ...current.manifest,
+  return transitionRunManifest({
+    workspace,
+    conversationId,
+    runId,
     status: 'cancelled',
-    finishedAt: cancelledAt,
-    updatedAt: cancelledAt,
-    resolution: 'cancelled',
-    error: current.manifest.error || reason,
-    budgetUse: budgetUseOrUnknown(current.manifest),
-    statusHistory: [
-      ...(Array.isArray(current.manifest.statusHistory) ? current.manifest.statusHistory : []),
-      { status: 'cancelled', at: cancelledAt },
-    ],
-  };
-  return writeRunManifest({ workspace, conversationId, runId, manifest });
+    at: cancelledAt,
+    shouldTransition: (status) => !isTerminalResearchRun(status),
+    patch: (manifest) => ({
+      finishedAt: cancelledAt,
+      resolution: 'cancelled',
+      error: manifest.error || reason,
+    }),
+  });
 }
 
 export async function checkpointRunManifest({
@@ -111,21 +130,15 @@ export async function checkpointRunManifest({
   checkpoint,
   checkpointedAt = new Date().toISOString(),
 }) {
-  const current = await readRunManifest({ workspace, conversationId, runId });
-  if (isTerminalResearchRun(current.manifest.status)) return current;
-  const manifest = {
-    ...current.manifest,
+  return transitionRunManifest({
+    workspace,
+    conversationId,
+    runId,
     status: 'waiting-checkpoint',
-    checkpoint,
-    checkpointedAt,
-    updatedAt: checkpointedAt,
-    budgetUse: budgetUseOrUnknown(current.manifest),
-    statusHistory: [
-      ...(Array.isArray(current.manifest.statusHistory) ? current.manifest.statusHistory : []),
-      { status: 'waiting-checkpoint', at: checkpointedAt },
-    ],
-  };
-  return writeRunManifest({ workspace, conversationId, runId, manifest });
+    at: checkpointedAt,
+    shouldTransition: (status) => !isTerminalResearchRun(status),
+    patch: () => ({ checkpoint, checkpointedAt }),
+  });
 }
 
 export async function failRunManifest({
@@ -135,19 +148,13 @@ export async function failRunManifest({
   failedAt = new Date().toISOString(),
   error = 'Research Run failed before finalization.',
 }) {
-  const current = await readRunManifest({ workspace, conversationId, runId });
-  if (isTerminalResearchRun(current.manifest.status)) return current;
-  const manifest = {
-    ...current.manifest,
+  return transitionRunManifest({
+    workspace,
+    conversationId,
+    runId,
     status: 'failed',
-    finishedAt: failedAt,
-    updatedAt: failedAt,
-    error,
-    budgetUse: budgetUseOrUnknown(current.manifest),
-    statusHistory: [
-      ...(Array.isArray(current.manifest.statusHistory) ? current.manifest.statusHistory : []),
-      { status: 'failed', at: failedAt },
-    ],
-  };
-  return writeRunManifest({ workspace, conversationId, runId, manifest });
+    at: failedAt,
+    shouldTransition: (status) => !isTerminalResearchRun(status),
+    patch: () => ({ finishedAt: failedAt, error }),
+  });
 }
