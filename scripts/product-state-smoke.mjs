@@ -325,6 +325,11 @@ try {
   assert.equal(await evaluate(cdp, `document.querySelectorAll('.project-stage-card').length`), 6);
   assert.equal(await evaluate(cdp, `document.querySelector('[data-stage-card="evidence"]')?.classList.contains('pending')`), true);
   assert.match(await evaluate(cdp, `document.querySelector('[data-stage-card="evidence"]')?.title || ''`), /Scoping/);
+  assert.equal(await evaluate(cdp, `Boolean(document.querySelector('#evidence-freeze') && document.querySelector('#evidence-list'))`), true);
+  assert.equal(await evaluate(cdp, `typeof window.scienceAgent.evidenceAppend === 'function' && typeof window.scienceAgent.evidenceRetract === 'function' && typeof window.scienceAgent.claimRecord === 'function' && typeof window.scienceAgent.claimLinkEvidence === 'function'`), true);
+  assert.equal(await evaluate(cdp, `typeof window.scienceAgent.artifactWriteVersion === 'function'`), true);
+  assert.equal(await evaluate(cdp, `typeof window.scienceAgent.buildPaperPackageReference === 'function'`), true);
+  assert.match(await evaluate(cdp, `document.querySelector('#evidence-summary')?.textContent || ''`), /尚未记录/);
   await evaluate(cdp, `(async () => {
     const draft = ${JSON.stringify(smokeCharterDraft)};
     const forged = await window.scienceAgent.projectCharterSaveDraft({
@@ -360,17 +365,15 @@ try {
   assert.equal(stageState.project.stageGraph.stages.find((stage) => stage.key === 'scoping').status, 'completed');
   assert.equal(stageState.project.charter.approved.question, 'How should the smoke-test evidence be interpreted?');
   assert.match(await evaluate(cdp, `document.querySelector('[data-stage-card="synthesis"]')?.title || ''`), /Evidence/);
-  await evaluate(cdp, `(() => {
-    document.querySelector('[data-stage-action="not-applicable"]').click();
-    document.querySelector('#stage-na-reason').value = 'The project uses only locally generated simulation output.';
-    document.querySelector('#stage-na-form').requestSubmit();
-    return true;
-  })()`);
-  stageState = await waitForResearchStage(cdp, 'inquiry');
-  const evidenceStage = stageState.project.stageGraph.stages.find((stage) => stage.key === 'evidence');
-  assert.equal(evidenceStage.status, 'not-applicable');
-  assert.equal(evidenceStage.notApplicableReason, 'The project uses only locally generated simulation output.');
-  console.log('OK   Research Stage graph exposes locks and persists completed and not-applicable stages');
+  const evidenceSkip = await evaluate(cdp, `window.scienceAgent.projectStageNotApplicable({
+    stageKey: 'evidence',
+    reason: 'Evidence cannot be skipped.',
+  }).then(() => ({ ok: true, message: '' }), (error) => ({ ok: false, message: error.message }))`);
+  assert.equal(evidenceSkip.ok, false);
+  assert.match(evidenceSkip.message, /Evidence Freeze|不适用/);
+  stageState = await waitForResearchStage(cdp, 'evidence');
+  assert.equal(stageState.project.stageGraph.stages.find((stage) => stage.key === 'evidence').status, 'current');
+  console.log('OK   Research Stage graph enforces mandatory Evidence Freeze');
 
   const workspaceGuard = await evaluate(cdp, `(async () => {
     const config = await window.scienceAgent.configLoad();
@@ -486,7 +489,7 @@ try {
   assert.equal(switchedState.conversations.length, 1);
   assert.equal(switchedState.sources.some((source) => source.id === smokeSource.id), true);
   assert.deepEqual(switchedState.conversations.find((conversation) => conversation.id === expectedId).activeSourceIds, [smokeSource.id]);
-  assert.equal(switchedState.project.stageGraph.currentStageKey, 'inquiry');
+  assert.equal(switchedState.project.stageGraph.currentStageKey, 'evidence');
   const activeWorkspace = await pollUntil(
     async () => (await evaluate(cdp, 'window.scienceAgent.configLoad()')).workspace,
     (value) => value === workspace,
@@ -547,10 +550,10 @@ try {
   await evaluate(cdp, `document.querySelector('#new-research').click()`);
   await delay(250);
   const withSecondConversation = await evaluate(cdp, 'window.scienceAgent.productStateLoad()');
-  assert.equal(withSecondConversation.project.stageGraph.currentStageKey, 'inquiry');
+  assert.equal(withSecondConversation.project.stageGraph.currentStageKey, 'evidence');
   await evaluate(cdp, `document.querySelector('[data-conversation-id="${expectedId}"]').click()`);
   await waitForActiveConversation(cdp, expectedId);
-  assert.equal(await evaluate(cdp, `document.querySelector('#project-home').dataset.currentStageKey`), 'inquiry');
+  assert.equal(await evaluate(cdp, `document.querySelector('#project-home').dataset.currentStageKey`), 'evidence');
   console.log('OK   Research Stage state remains visible while switching Conversations in one Project');
   const firstConversation = withSecondConversation.conversations.find((conversation) => conversation.id === expectedId);
   const updatedConversation = {
@@ -572,10 +575,9 @@ try {
   assert.equal(restored.activeId, expectedId);
   assert.equal(restored.conversations.find((conversation) => conversation.id === expectedId).title, 'Durable evidence review');
   assert.equal(restored.conversations.find((conversation) => conversation.id === expectedId).messages[0].content, 'Persist this exact message.');
-  assert.equal(restored.project.stageGraph.currentStageKey, 'inquiry');
+  assert.equal(restored.project.stageGraph.currentStageKey, 'evidence');
   assert.equal(restored.project.stageGraph.stages.find((stage) => stage.key === 'scoping').status, 'completed');
-  assert.equal(restored.project.stageGraph.stages.find((stage) => stage.key === 'evidence').status, 'not-applicable');
-  assert.equal(restored.project.stageGraph.stages.find((stage) => stage.key === 'evidence').notApplicableReason, 'The project uses only locally generated simulation output.');
+  assert.equal(restored.project.stageGraph.stages.find((stage) => stage.key === 'evidence').status, 'current');
   console.log('OK   Product state survives an Electron restart');
 
   const interruptedConversation = {

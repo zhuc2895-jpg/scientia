@@ -13,6 +13,7 @@ export function createDaemonManager({
   pythonExecutable,
   readConfigFile,
   defaultMaxTokens,
+  onRunResult = null,
 }) {
   let child = null;
   let ready = false;
@@ -96,7 +97,21 @@ export function createDaemonManager({
       console.error(`[science-agent] ${message.message || ''}`);
       return;
     }
-    if (message.type === 'result' || message.type === 'error' || message.type === 'cancelled') {
+    if (message.type === 'result') {
+      if (message.runId) clearRun(message.runId);
+      if (typeof onRunResult !== 'function') {
+        broadcast(message);
+        return;
+      }
+      Promise.resolve(onRunResult(message))
+        .then((result) => broadcast({ ...message, ...(result && typeof result === 'object' ? result : {}) }))
+        .catch((error) => {
+          console.error('[science-agent] run result post-processing failed:', error);
+          broadcast({ ...message, resultPostProcessingError: error.message || 'Run result post-processing failed.' });
+        });
+      return;
+    }
+    if (message.type === 'error' || message.type === 'cancelled') {
       broadcast(message);
       if (message.runId) clearRun(message.runId);
       return;

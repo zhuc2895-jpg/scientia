@@ -18,6 +18,8 @@ import {
   reopenResearchStage,
 } from './research-stages.js';
 import { sourceCheckpointPrompt } from './checkpoint-presentation.js';
+import { summarizeEvidenceLedger } from './evidence-ledger.js';
+import { renderEvidenceLedgerView } from './evidence-ledger-view.js';
 import {
   buildRunContinuationPrompt,
   canContinueRecoveredRun,
@@ -46,6 +48,10 @@ const state = {
   activeProjectId: null,
   project: null,
   sources: [],
+  evidence: [],
+  evidenceSummary: null,
+  claims: [],
+  claimAudit: { oneSided: [] },
   conversations: [],
   activeId: null,
   pendingProjectImport: null,
@@ -124,6 +130,10 @@ const els = {
   sourceCount: $('#source-count'),
   sourceList: $('#source-list'),
   activeSourceSummary: $('#active-source-summary'),
+  evidenceCount: $('#evidence-count'),
+  evidenceFreeze: $('#evidence-freeze'),
+  evidenceSummary: $('#evidence-summary'),
+  evidenceList: $('#evidence-list'),
   sourceReferenceDialog: $('#source-reference-dialog'),
   sourceReferenceForm: $('#source-reference-form'),
   sourceReference: $('#source-reference'),
@@ -264,6 +274,10 @@ function applyProductState(productState) {
   state.activeProjectId = productState?.activeProjectId || productState?.project?.id || null;
   state.project = productState?.project || null;
   state.sources = Array.isArray(productState?.sources) ? productState.sources : [];
+  state.evidence = Array.isArray(productState?.evidence) ? productState.evidence : [];
+  state.evidenceSummary = productState?.evidenceSummary || summarizeEvidenceLedger(state.evidence, state.sources);
+  state.claims = Array.isArray(productState?.claims) ? productState.claims : [];
+  state.claimAudit = productState?.claimAudit || { oneSided: [] };
   state.conversations = Array.isArray(productState?.conversations) ? productState.conversations : [];
   state.activeId = productState?.activeId || null;
   state.requiresResearchWorkspaceBinding = Boolean(productState?.requiresResearchWorkspaceBinding);
@@ -1080,6 +1094,35 @@ function renderSourceLibrary() {
   }).join('');
 }
 
+function renderEvidenceLedger() {
+  if (!els.evidenceList) return;
+  const view = renderEvidenceLedgerView({
+    evidence: state.evidence,
+    sources: state.sources,
+    claims: state.claims,
+    claimAudit: state.claimAudit,
+    stageGraph: state.project?.stageGraph,
+    escapeHTML,
+  });
+  els.evidenceCount.textContent = view.countText;
+  els.evidenceFreeze.textContent = view.freeze.label;
+  els.evidenceFreeze.dataset.state = view.freeze.state;
+  els.evidenceSummary.textContent = view.summaryText;
+  els.evidenceList.innerHTML = view.html;
+}
+
+async function applyEvidenceMutation(operation, successMessage) {
+  try {
+    applyProductState(await operation());
+    renderAll();
+    showToast(successMessage);
+    return true;
+  } catch (error) {
+    showToast(error.message || 'Evidence Ledger 更新失败。', 5000);
+    return false;
+  }
+}
+
 function renderWorkspace() {
   const workspace = state.workspace;
   const pathValue = state.config?.workspace || '';
@@ -1092,7 +1135,7 @@ function renderWorkspace() {
   els.metricData.textContent = counts.data || 0;
   els.metricCode.textContent = counts.code || 0;
   els.metricOutputs.textContent = workspace?.research?.outputCount || 0;
-  els.metricEvidence.textContent = workspace?.research?.evidenceCount || 0;
+  els.metricEvidence.textContent = state.evidenceSummary?.active ?? 0;
   els.fileCount.textContent = `${workspace?.totalFiles || 0} files`;
   const latestRun = workspace?.research?.latestRun;
   if (latestRun) {
@@ -1189,6 +1232,7 @@ function renderAll() {
   renderTimeline();
   renderWorkspace();
   renderSourceLibrary();
+  renderEvidenceLedger();
   renderPendingAttachments();
   applyRuntimeState();
 }
@@ -1476,6 +1520,32 @@ async function completeRun(event) {
     }
   } else if (event.charterDraftError) {
     showToast(event.charterDraftError, 6000);
+  }
+  if (event.resultPostProcessingError) {
+    showToast(`Research Run 结果后处理失败：${event.resultPostProcessingError}`, 7000);
+  }
+  if (event.artifactImportError) {
+    showToast(`Stage Artifact 归档失败：${event.artifactImportError}`, 7000);
+  } else if (event.artifactImport?.imported) {
+    showToast(`Stage Artifact 新增 ${event.artifactImport.imported} 个不可变版本。`, 5000);
+  }
+  if (event.evidenceImport || event.evidenceImportError) {
+    try {
+      applyProductState(await bridge.productStateLoad());
+      if (event.evidenceImportError) {
+        showToast(`Evidence Ledger 同步失败：${event.evidenceImportError}`, 7000);
+      } else if (event.evidenceImport.rejected?.length || event.evidenceImport.malformedLines) {
+        const rejected = event.evidenceImport.rejected?.length || 0;
+        showToast(
+          `新增 ${event.evidenceImport.imported} 条证据；${rejected} 条未通过来源绑定，${event.evidenceImport.malformedLines || 0} 行损坏。`,
+          7500,
+        );
+      } else if (event.evidenceImport.imported) {
+        showToast(`Evidence Ledger 新增 ${event.evidenceImport.imported} 条可核验记录。`, 5000);
+      }
+    } catch (error) {
+      showToast(error.message || 'Evidence Ledger 已导入，但产品状态刷新失败。', 6000);
+    }
   }
   clearInterval(state.elapsedTimer);
   state.activeRun = null;
@@ -2187,6 +2257,45 @@ function bindEvents() {
     if (sourceButton) void bridge.openPath(sourceButton.dataset.openSource);
   });
 
+  els.evidenceList.addEventListener('click', async (event) => {
+    const correctButton = event.target.closest('[data-correct-evidence]');
+    if (correctButton) {
+      const record = state.evidence.find((item) => item.id === correctButton.dataset.correctEvidence);
+      if (!record) return;
+      const locator = window.prompt('输入新的 Evidence 定位：', record.locator || '');
+      if (!locator) return;
+      const quote = window.prompt('输入新的短引文：', record.quote || '');
+      if (!quote) return;
+      const claim = window.prompt('输入更正后的有限主张：', record.claim || '');
+      if (!claim) return;
+      await applyEvidenceMutation(
+        () => bridge.evidenceAppend({
+          sourceId: record.sourceId,
+          locator,
+          quote,
+          claim,
+          confidence: record.confidence,
+          relation: record.relation,
+          supersedesId: record.id,
+        }),
+        'Evidence Record 已追加更正版本。',
+      );
+      return;
+    }
+    const retractButton = event.target.closest('[data-retract-evidence]');
+    if (retractButton) {
+      const rationale = window.prompt('输入撤回这条 Evidence Record 的理由：');
+      if (!rationale) return;
+      await applyEvidenceMutation(
+        () => bridge.evidenceRetract({
+          id: retractButton.dataset.retractEvidence,
+          rationale,
+        }),
+        'Evidence Record 已追加撤回记录。',
+      );
+    }
+  });
+
   els.attachmentTray.addEventListener('click', (event) => {
     const remove = event.target.closest('[data-remove-attachment]');
     if (!remove) return;
@@ -2390,15 +2499,23 @@ function createPreviewBridge() {
       id: 'preview-source-1', projectId: previewActiveProjectId, kind: 'pdf', title: 'Reproducibility in computational science',
       authors: ['A. Researcher', 'B. Scientist'], year: 2025, doi: '10.1000/reproducibility', url: null, venue: 'Research Methods',
       stableIdentifier: 'doi:10.1000/reproducibility', localLocator: '.science/sources/reproducibility.pdf',
-      contentHash: '1'.repeat(64), acquiredAt: new Date().toISOString(), metadata: {},
+      contentHash: '1'.repeat(64), observedContentHash: '1'.repeat(64), verificationState: 'verified', freshnessState: 'current', acquiredAt: new Date().toISOString(), metadata: {},
     },
     {
       id: 'preview-source-2', projectId: previewActiveProjectId, kind: 'bibtex', title: 'Evidence-first research workflows',
       authors: ['C. Author'], year: 2024, doi: '10.1000/evidence-first', url: null, venue: 'Open Research',
       stableIdentifier: 'doi:10.1000/evidence-first', localLocator: '.science/sources/workflows.bib#entry-1',
-      contentHash: '2'.repeat(64), acquiredAt: new Date().toISOString(), metadata: {},
+      contentHash: '2'.repeat(64), observedContentHash: '2'.repeat(64), verificationState: 'verified', freshnessState: 'current', acquiredAt: new Date().toISOString(), metadata: {},
     },
   ];
+  const previewEvidence = [{
+    id: 'preview-evidence-1', projectId: previewActiveProjectId, sourceId: 'preview-source-1',
+    sourceReference: 'doi:10.1000/reproducibility', sourceTitle: 'Reproducibility in computational science',
+    sourceContentHash: '1'.repeat(64), claim: 'Reproducible computational workflows require explicit environment and data provenance.',
+    locator: 'page:4', quote: 'The workflow preserved the exact environment and data lineage.', confidence: 'high',
+    relation: 'supports', citationNumber: 1, verificationState: 'verified', supersedesId: null, retractsId: null,
+    runId: 'preview-run-1', runEntryIndex: 0, metadata: {}, createdAt: new Date().toISOString(),
+  }];
   const previewStageStates = new Map([[previewActiveProjectId, createInitialResearchStageState()]]);
   const previewCharterStates = new Map([[previewActiveProjectId, createInitialResearchCharterState()]]);
   const previewConversationsByProject = new Map([[previewActiveProjectId, []]]);
@@ -2426,15 +2543,23 @@ function createPreviewBridge() {
       ),
     };
   };
-  const previewProductState = () => ({
-    projects: previewProjects.map(previewSerializeProject),
-    activeProjectId: previewActiveProjectId,
-    project: previewSerializeProject(previewProject()),
-    sources: previewSources.filter((source) => source.projectId === previewActiveProjectId).map((source) => structuredClone(source)),
-    conversations: (previewConversationsByProject.get(previewActiveProjectId) || []).map((conversation) => structuredClone(conversation)),
-    activeId: previewActiveConversationByProject.get(previewActiveProjectId) || null,
-    migrationComplete: previewMigrationComplete,
-  });
+  const previewProductState = () => {
+    const sources = previewSources.filter((source) => source.projectId === previewActiveProjectId).map((source) => structuredClone(source));
+    const evidence = previewEvidence.filter((record) => record.projectId === previewActiveProjectId).map((record) => structuredClone(record));
+    return {
+      projects: previewProjects.map(previewSerializeProject),
+      activeProjectId: previewActiveProjectId,
+      project: previewSerializeProject(previewProject()),
+      sources,
+      evidence,
+      evidenceSummary: summarizeEvidenceLedger(evidence, sources),
+      claims: [],
+      claimAudit: { oneSided: [] },
+      conversations: (previewConversationsByProject.get(previewActiveProjectId) || []).map((conversation) => structuredClone(conversation)),
+      activeId: previewActiveConversationByProject.get(previewActiveProjectId) || null,
+      migrationComplete: previewMigrationComplete,
+    };
+  };
   return {
     async configLoad() { return { ...previewConfig }; },
     async pickResearchWorkspace() { return `${previewWorkspace} Selected`; },

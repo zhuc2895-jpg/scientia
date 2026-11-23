@@ -58,17 +58,22 @@ test('a stage can be explicitly skipped only with a recorded reason', () => {
   });
 
   assert.throws(
-    () => markResearchStageNotApplicable(initial, 'evidence', '   ', { markedAt: timestamp }),
-    /原因/,
+    () => markResearchStageNotApplicable(initial, 'evidence', 'No external evidence is available.', { markedAt: timestamp }),
+    /Evidence Freeze|不适用/,
   );
 
-  const skipped = markResearchStageNotApplicable(initial, 'evidence', 'No external evidence is available.', { markedAt: timestamp });
+  const afterward = completeResearchStage(initial, 'evidence', { completedAt: timestamp });
+  assert.throws(
+    () => markResearchStageNotApplicable(afterward, 'inquiry', '   ', { markedAt: timestamp }),
+    /原因/,
+  );
+  const skipped = markResearchStageNotApplicable(afterward, 'inquiry', 'No independent inquiry is required.', { markedAt: timestamp });
   const graph = buildResearchStageGraph(skipped);
 
-  assert.equal(graph.currentStageKey, 'inquiry');
-  assert.equal(graph.stages[1].status, 'not-applicable');
-  assert.equal(graph.stages[1].notApplicableReason, 'No external evidence is available.');
-  assert.equal(graph.stages[1].isLocked, false);
+  assert.equal(graph.currentStageKey, 'synthesis');
+  assert.equal(graph.stages[2].status, 'not-applicable');
+  assert.equal(graph.stages[2].notApplicableReason, 'No independent inquiry is required.');
+  assert.equal(graph.stages[2].isLocked, false);
 });
 
 test('iterative stages can be re-entered without erasing completed records', () => {

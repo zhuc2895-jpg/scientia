@@ -65,6 +65,33 @@ export function normalizeSourceUrl(value) {
   }
 }
 
+export function sourceReferenceMatches(reference, source) {
+  const raw = String(reference || '').trim();
+  if (!raw || !source) return false;
+  const lowered = raw.replace(/\\/g, '/').toLowerCase();
+  const rawDoi = normalizeDoi(raw);
+  const rawUrl = normalizeSourceUrl(raw);
+  const sourceDoi = normalizeDoi(source.doi || source.stableIdentifier);
+  const sourceUrl = normalizeSourceUrl(source.url);
+  const sourcePath = String(source.localLocator || '').replace(/\\/g, '/').toLowerCase();
+  const rawPath = lowered.split('#', 1)[0].replace(/\/+$/, '');
+  const candidates = [
+    source.id,
+    source.stableIdentifier,
+    source.doi,
+    source.citekey,
+    source.localLocator,
+    source.title,
+  ].map((value) => String(value || '').trim().replace(/\\/g, '/').toLowerCase()).filter(Boolean);
+  if (rawDoi && sourceDoi && rawDoi === sourceDoi) return true;
+  if (rawUrl && sourceUrl && rawUrl === sourceUrl) return true;
+  if (candidates.includes(lowered)) return true;
+  if (sourcePath && rawPath === sourcePath.split('#', 1)[0].replace(/\/+$/, '')) return true;
+  const basename = rawPath.split('/').pop();
+  const sourceBasename = sourcePath.split('#', 1)[0].split('/').pop();
+  return Boolean(basename && sourceBasename && basename === sourceBasename);
+}
+
 export function classifyReferenceInput(value) {
   const raw = String(value || '').trim();
   const doi = normalizeDoi(raw);

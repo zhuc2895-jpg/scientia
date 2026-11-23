@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,7 +15,9 @@ function temporaryDatabase() {
 
 function openTestRepository(databasePath) {
   const repository = openProductRepository({ databasePath });
-  repository.bindPendingBootstrapResearchProject({ workspacePath: 'C:/Research/Test Project' });
+  const workspacePath = path.join(path.dirname(databasePath), 'workspace');
+  mkdirSync(workspacePath, { recursive: true });
+  repository.bindPendingBootstrapResearchProject({ workspacePath });
   return repository;
 }
 
@@ -254,7 +257,7 @@ test('projects own isolated conversations and each project keeps its own active 
   repository.setActiveProject(firstProject.id);
   state = repository.loadState();
   assert.equal(state.activeProjectId, firstProject.id);
-  assert.equal(state.project.workspacePath, 'C:/Research/Test Project');
+  assert.equal(state.project.workspacePath, path.join(path.dirname(databasePath), 'workspace'));
   assert.deepEqual(state.conversations, [firstConversation]);
   assert.equal(state.activeId, firstConversation.id);
 
@@ -299,7 +302,7 @@ test('projects cannot share one research workspace', (t) => {
   assert.throws(() => repository.createProject({
     id: 'project-2',
     name: 'Duplicate workspace',
-    workspacePath: 'c:/research/test project',
+    workspacePath: repository.loadState().project.workspacePath,
     workspaceKind: 'imported',
   }), /目录重叠/);
 });
@@ -315,7 +318,7 @@ test('nested workspaces cannot be bound to different projects', (t) => {
   assert.throws(() => repository.createProject({
     id: 'project-child',
     name: 'Nested workspace',
-    workspacePath: 'C:/Research/Test Project/child',
+    workspacePath: path.join(repository.loadState().project.workspacePath, 'child'),
     workspaceKind: 'imported',
   }), /目录重叠/);
 });
@@ -331,7 +334,7 @@ test('a parent workspace cannot later contain an existing project workspace', (t
   assert.throws(() => repository.createProject({
     id: 'project-parent',
     name: 'Parent workspace',
-    workspacePath: 'C:/Research',
+    workspacePath: path.dirname(repository.loadState().project.workspacePath),
     workspaceKind: 'imported',
   }), /目录重叠/);
 });
@@ -564,25 +567,29 @@ test('research stages persist completed and not-applicable state across restarts
   assert.match(initial.stages[1].lockReason, /Scoping/);
 
   approveTestCharter(repository);
+  freezeEvidence(repository);
+  repository.completeResearchStage('evidence');
   repository.markResearchStageNotApplicable({
-    stageKey: 'evidence',
+    stageKey: 'inquiry',
     reason: 'This manuscript uses only project-generated simulation data.',
   });
   const beforeRestart = repository.loadState().project.stageGraph;
-  assert.equal(beforeRestart.currentStageKey, 'inquiry');
+  assert.equal(beforeRestart.currentStageKey, 'synthesis');
   assert.equal(beforeRestart.stages[0].status, 'completed');
-  assert.equal(beforeRestart.stages[1].status, 'not-applicable');
-  assert.equal(beforeRestart.stages[1].notApplicableReason, 'This manuscript uses only project-generated simulation data.');
+  assert.equal(beforeRestart.stages[1].status, 'completed');
+  assert.equal(beforeRestart.stages[2].status, 'not-applicable');
+  assert.equal(beforeRestart.stages[2].notApplicableReason, 'This manuscript uses only project-generated simulation data.');
   assert.match(beforeRestart.nextAction.description, /Synthesis/);
   repository.close();
 
   repository = openTestRepository(databasePath);
   const restored = repository.loadState().project.stageGraph;
-  assert.equal(restored.currentStageKey, 'inquiry');
+  assert.equal(restored.currentStageKey, 'synthesis');
   assert.equal(restored.stages[0].status, 'completed');
-  assert.equal(restored.stages[1].status, 'not-applicable');
-  assert.equal(restored.stages[1].notApplicableReason, 'This manuscript uses only project-generated simulation data.');
-  assert.equal(restored.progress.completed, 1);
+  assert.equal(restored.stages[1].status, 'completed');
+  assert.equal(restored.stages[2].status, 'not-applicable');
+  assert.equal(restored.stages[2].notApplicableReason, 'This manuscript uses only project-generated simulation data.');
+  assert.equal(restored.progress.completed, 2);
   assert.equal(restored.progress.notApplicable, 1);
 });
 
@@ -630,6 +637,7 @@ test('research stage state is project-scoped and completed stages can be revisit
 
   const initialProjectId = repository.loadState().activeProjectId;
   approveTestCharter(repository);
+  freezeEvidence(repository);
   repository.completeResearchStage('evidence');
 
   const otherProject = repository.createProject({
@@ -678,6 +686,8 @@ test('the complete stage graph reaches a durable terminal state', (t) => {
   });
 
   approveTestCharter(repository);
+  freezeEvidence(repository);
+  balanceEvidence(repository);
   for (const key of ['evidence', 'inquiry', 'synthesis', 'manuscript', 'release']) {
     repository.completeResearchStage(key);
   }
@@ -819,6 +829,7 @@ test('editing an approved Research Charter creates a revision and requires re-ap
   });
 
   approveTestCharter(repository);
+  freezeEvidence(repository);
   repository.completeResearchStage('evidence');
   assert.equal(repository.loadState().project.stageGraph.currentStageKey, 'inquiry');
 
@@ -931,6 +942,73 @@ function sourceVerification(contentHash = 'a'.repeat(64)) {
     claim: 'The result is supported.',
     contentHash,
   };
+}
+
+function freezeEvidence(repository) {
+  if (!repository.getSource('source-1')) {
+    repository.registerSources({ sources: [sourceRecord()] });
+  }
+  const source = repository.getSource('source-1');
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(source.observedContentHash || source.contentHash),
+  });
+  repository.appendEvidence(evidenceEntry({ sourceContentHash: source.observedContentHash || source.contentHash }));
+  for (const artifact of [
+    ['search-protocol.md', 'Search Protocol'],
+    ['evidence-matrix.md', 'Evidence Matrix'],
+  ]) {
+    if (repository.getStageArtifact({ stageKey: 'evidence', artifactKey: artifact[0] })) continue;
+    recordTestArtifact(repository, {
+      stageKey: 'evidence',
+      artifactKey: artifact[0],
+      title: artifact[1],
+      content: `${artifact[1]} fixture
+`,
+      generatedByRunId: 'test-run',
+    });
+  }
+}
+
+function balanceEvidence(repository) {
+  repository.registerSources({
+    sources: [sourceRecord({
+      id: 'source-2',
+      doi: '10.1000/balanced',
+      stableIdentifier: 'doi:10.1000/balanced',
+      localLocator: '.science/sources/balanced.md',
+    })],
+  });
+  repository.setSourceVerification({
+    id: 'source-2',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  repository.appendEvidence(evidenceEntry({
+    sourceId: 'source-2',
+    claim: evidenceEntry().claim,
+    quote: 'A conflicting result was observed.',
+    locator: 'line:20',
+    relation: 'refutes',
+  }));
+}
+
+function recordTestArtifact(repository, payload) {
+  const state = repository.loadState();
+  const runDir = path.join(state.project.workspacePath, '.science', 'runs', 'test-conversation', payload.generatedByRunId);
+  mkdirSync(runDir, { recursive: true });
+  const content = Buffer.isBuffer(payload.content) ? payload.content : Buffer.from(String(payload.content ?? ''), 'utf8');
+  writeFileSync(path.join(runDir, 'manifest.json'), JSON.stringify({
+    runId: payload.generatedByRunId,
+    projectId: state.activeProjectId,
+    status: 'completed',
+    artifacts: [{
+      path: String(payload.artifactKey || '').replace(/\\/g, '/'),
+      sha256: createHash('sha256').update(content).digest('hex'),
+    }],
+  }));
+  return repository.recordArtifactVersion(payload);
 }
 
 function sourceRecord(overrides = {}) {
@@ -1072,10 +1150,18 @@ test('adding a source after Evidence revokes freeze by returning the project to 
   });
 
   approveTestCharter(repository);
+  freezeEvidence(repository);
   repository.completeResearchStage('evidence');
   assert.equal(repository.loadState().project.stageGraph.currentStageKey, 'inquiry');
 
-  repository.registerSources({ sources: [sourceRecord()] });
+  repository.registerSources({
+    sources: [sourceRecord({
+      id: 'source-2',
+      doi: '10.1000/new-source',
+      stableIdentifier: 'doi:10.1000/new-source',
+      localLocator: '.science/sources/new-source.md',
+    })],
+  });
   const stageGraph = repository.loadState().project.stageGraph;
   assert.equal(stageGraph.currentStageKey, 'evidence');
   assert.equal(stageGraph.currentStage.isCompleted, true);
@@ -1201,6 +1287,7 @@ test('removing a source clears active sets and revokes Evidence Freeze', (t) => 
     sourceIds: ['source-1'],
   });
   approveTestCharter(repository);
+  freezeEvidence(repository);
   repository.completeResearchStage('evidence');
   assert.equal(repository.loadState().project.stageGraph.currentStageKey, 'inquiry');
 
@@ -1231,6 +1318,7 @@ test('source integrity refresh marks changed content stale and revokes Evidence 
   assert.equal(repository.getSource('source-1').freshnessState, 'current');
 
   approveTestCharter(repository);
+  freezeEvidence(repository);
   repository.completeResearchStage('evidence');
   const changed = repository.refreshSourceIntegrity({ id: 'source-1', contentHash: 'b'.repeat(64) });
   const source = changed.sources.find((item) => item.id === 'source-1');
@@ -1654,4 +1742,547 @@ test('cancelling a pending external action clears it from recovery', (t) => {
   });
   assert.equal(cancelled.metadata.executionState, 'cancelled');
   assert.equal(repository.listPendingCheckpoints().length, 0);
+});
+
+function evidenceEntry(overrides = {}) {
+  return {
+    sourceId: 'source-1',
+    claim: 'The trial reports a reproducible improvement.',
+    locator: 'line:12',
+    quote: 'The trial reports a reproducible improvement.',
+    confidence: 'high',
+    relation: 'supports',
+    ...overrides,
+  };
+}
+
+test('evidence ledger persists append-only records and reports citation-ready status', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  let repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  const state = repository.appendEvidence(evidenceEntry());
+  assert.equal(state.evidence.length, 1);
+  assert.equal(state.evidence[0].sourceId, 'source-1');
+  assert.equal(state.evidence[0].sourceContentHash, 'a'.repeat(64));
+  assert.deepEqual(state.evidenceSummary, {
+    total: 1,
+    active: 1,
+    verified: 1,
+    partial: 0,
+    unverified: 0,
+    stale: 0,
+    sourceMissing: 0,
+    hashMismatch: 0,
+    superseded: 0,
+    retracted: 0,
+    retraction: 0,
+  });
+
+  repository.close();
+  repository = openTestRepository(databasePath);
+  const restored = repository.loadState();
+  assert.equal(restored.evidence.length, 1);
+  assert.equal(restored.evidenceSummary.verified, 1);
+});
+
+test('evidence admission requires a current verified source and the exact content hash', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  assert.throws(() => repository.appendEvidence(evidenceEntry()), /verified|验证/);
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  assert.throws(
+    () => repository.appendEvidence(evidenceEntry({ sourceContentHash: 'b'.repeat(64) })),
+    /hash|内容/,
+  );
+  repository.refreshSourceIntegrity({ id: 'source-1', contentHash: 'b'.repeat(64) });
+  assert.throws(
+    () => repository.appendEvidence(evidenceEntry({ sourceContentHash: 'b'.repeat(64) })),
+    /current|当前/,
+  );
+  assert.throws(() => repository.appendEvidence(evidenceEntry({ sourceId: 'missing-source' })), /Source/);
+});
+
+test('source changes invalidate citation-ready evidence and reopen Evidence Freeze', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  repository.appendEvidence(evidenceEntry());
+  for (const [artifactKey, title] of [
+    ['search-protocol.md', 'Search Protocol'],
+    ['evidence-matrix.md', 'Evidence Matrix'],
+  ]) {
+    recordTestArtifact(repository, {
+      stageKey: 'evidence',
+      artifactKey,
+      title,
+      content: `${title} fixture
+`,
+      generatedByRunId: 'run-1',
+    });
+  }
+  approveTestCharter(repository);
+  repository.completeResearchStage('evidence');
+  assert.equal(repository.loadState().project.stageGraph.currentStageKey, 'inquiry');
+
+  const changed = repository.refreshSourceIntegrity({ id: 'source-1', contentHash: 'b'.repeat(64) });
+  assert.equal(changed.project.stageGraph.currentStageKey, 'evidence');
+  assert.equal(changed.evidenceSummary.active, 0);
+  assert.equal(changed.evidenceSummary.stale, 1);
+});
+
+test('evidence corrections and retractions append records without rewriting history', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  let state = repository.appendEvidence(evidenceEntry());
+  const original = state.evidence[0];
+  state = repository.appendEvidence(evidenceEntry({
+    claim: 'The trial reports a narrower reproducible improvement.',
+    locator: 'line:13',
+    quote: 'A narrower reproducible improvement was observed.',
+    supersedesId: original.id,
+  }));
+  const replacement = state.evidence[1];
+  state = repository.retractEvidence({
+    id: replacement.id,
+    rationale: 'The replacement claim was withdrawn after checking the table.',
+  });
+
+  assert.equal(state.evidence.length, 3);
+  assert.equal(state.evidence[0].id, original.id);
+  assert.equal(state.evidence[0].claim, original.claim);
+  assert.equal(state.evidence[1].supersedesId, original.id);
+  assert.equal(state.evidence[2].retractsId, replacement.id);
+  assert.equal(state.evidenceSummary.superseded, 1);
+  assert.equal(state.evidenceSummary.retracted, 1);
+  assert.equal(state.evidenceSummary.retraction, 1);
+});
+
+test('run evidence import is idempotent and resolves registered source references', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  const entries = [
+    {
+      claim: 'The trial reports a reproducible improvement.',
+      source: 'https://doi.org/10.1000/trial',
+      sourceContentHash: 'a'.repeat(64),
+      locator: 'line:12',
+      quote: 'The trial reports a reproducible improvement.',
+      confidence: 'high',
+      addedAt: '2026-11-22T01:10:00.000Z',
+    },
+    {
+      claim: 'The comparison group remained stable.',
+      source: '.science/sources/trial.md',
+      sourceContentHash: 'a'.repeat(64),
+      locator: 'line:20',
+      quote: 'The comparison group remained stable.',
+      confidence: 'medium',
+      relation: 'context',
+      addedAt: '2026-11-22T01:11:00.000Z',
+      citationNumber: 2,
+    },
+  ];
+
+  const first = repository.importRunEvidence({ runId: 'run-1', entries });
+  assert.equal(first.imported, 2);
+  assert.equal(first.skipped, 0);
+  assert.equal(first.state.evidence.length, 2);
+  assert.equal(first.state.evidence[0].runId, 'run-1');
+  assert.equal(first.state.evidence.some((record) => record.citationNumber === 2), true);
+
+  const second = repository.importRunEvidence({ runId: 'run-1', entries });
+  assert.equal(second.imported, 0);
+  assert.equal(second.skipped, 2);
+  assert.equal(second.state.evidence.length, 2);
+});
+
+test('run evidence import rejects ambiguous basename-only source references', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({
+    sources: [
+      sourceRecord({
+        id: 'source-a',
+        doi: '10.1000/a',
+        stableIdentifier: 'doi:10.1000/a',
+        localLocator: '.science/sources/a/trial.md',
+      }),
+      sourceRecord({
+        id: 'source-b',
+        doi: '10.1000/b',
+        stableIdentifier: 'doi:10.1000/b',
+        localLocator: '.science/sources/b/trial.md',
+      }),
+    ],
+  });
+  for (const id of ['source-a', 'source-b']) {
+    repository.setSourceVerification({
+      id,
+      verificationState: 'verified',
+      verification: sourceVerification(),
+    });
+  }
+
+  const result = repository.importRunEvidence({
+    runId: 'run-ambiguous',
+    entries: [{
+      claim: 'Ambiguous filename evidence.',
+      source: 'trial.md',
+      sourceContentHash: 'a'.repeat(64),
+      locator: 'line:4',
+      quote: 'Ambiguous filename evidence.',
+      confidence: 'high',
+    }],
+  });
+  assert.equal(result.imported, 0);
+  assert.equal(result.rejected.length, 1);
+  assert.equal(result.state.evidence.length, 0);
+});
+
+test('Evidence stage cannot freeze an empty or unverifiable ledger', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  approveTestCharter(repository);
+  assert.throws(
+    () => repository.completeResearchStage('evidence'),
+    /Evidence Freeze|可核验|Evidence Ledger/,
+  );
+  assert.equal(repository.loadState().project.stageGraph.currentStageKey, 'evidence');
+});
+
+test('claims can link the same Evidence Record with distinct relations', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  const evidenceState = repository.appendEvidence(evidenceEntry());
+  const evidenceId = evidenceState.evidence[0].id;
+  repository.recordClaim({ id: 'claim-1', text: 'The treatment improves the outcome.' });
+  repository.recordClaim({ id: 'claim-2', text: 'The effect is not clinically meaningful.' });
+  repository.linkClaimEvidence({ claimId: 'claim-1', evidenceId, relation: 'supports' });
+  const state = repository.linkClaimEvidence({ claimId: 'claim-2', evidenceId, relation: 'refutes' });
+
+  assert.equal(state.claims.length, 3);
+  assert.deepEqual(
+    state.claims.find((claim) => claim.id === 'claim-1').evidenceLinks,
+    [{ evidenceId, relation: 'supports' }],
+  );
+  assert.deepEqual(
+    state.claims.find((claim) => claim.id === 'claim-2').evidenceLinks,
+    [{ evidenceId, relation: 'refutes' }],
+  );
+  assert.deepEqual(
+    state.claims.find((claim) => claim.text === evidenceEntry().claim).evidenceLinks,
+    [{ evidenceId, relation: 'supports' }],
+  );
+});
+
+test('claim and artifact identities are scoped to the Research Project', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const firstProjectId = repository.loadState().activeProjectId;
+  const secondWorkspace = path.join(directory, 'workspace-2');
+  mkdirSync(secondWorkspace, { recursive: true });
+  repository.createProject({
+    id: 'project-2',
+    name: 'Second Research Project',
+    workspacePath: secondWorkspace,
+    workspaceKind: 'managed',
+  });
+  const secondProjectId = 'project-2';
+
+  function appendSameClaim(projectId, sourceId) {
+    repository.setActiveProject(projectId);
+    repository.registerSources({ sources: [sourceRecord({ id: sourceId })] });
+    repository.setSourceVerification({
+      id: sourceId,
+      verificationState: 'verified',
+      verification: sourceVerification(),
+    });
+    return repository.appendEvidence(evidenceEntry({ sourceId }));
+  }
+
+  const first = appendSameClaim(firstProjectId, 'source-1');
+  const firstClaimId = first.claims.find((claim) => claim.text === evidenceEntry().claim).id;
+  const second = appendSameClaim(secondProjectId, 'source-2');
+  const secondClaimId = second.claims.find((claim) => claim.text === evidenceEntry().claim).id;
+  assert.notEqual(firstClaimId, secondClaimId);
+
+  repository.setActiveProject(firstProjectId);
+  const firstArtifact = recordTestArtifact(repository, {
+    stageKey: 'evidence',
+    artifactKey: 'evidence-matrix.md',
+    title: 'Evidence Matrix',
+    content: 'First project matrix\n',
+    generatedByRunId: 'run-project-1',
+  });
+  repository.setActiveProject(secondProjectId);
+  const secondArtifact = recordTestArtifact(repository, {
+    stageKey: 'evidence',
+    artifactKey: 'evidence-matrix.md',
+    title: 'Evidence Matrix',
+    content: 'Second project matrix\n',
+    generatedByRunId: 'run-project-2',
+  });
+  assert.notEqual(firstArtifact.artifact.id, secondArtifact.artifact.id);
+  assert.equal(secondArtifact.artifact.projectId, secondProjectId);
+});
+
+test('Evidence stage requires a search protocol and Evidence Matrix artifact', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  approveTestCharter(repository);
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  repository.appendEvidence(evidenceEntry());
+  assert.throws(
+    () => repository.completeResearchStage('evidence'),
+    /Evidence Matrix|Artifact/,
+  );
+
+  recordTestArtifact(repository, {
+    stageKey: 'evidence',
+    artifactKey: 'evidence-matrix.md',
+    title: 'Evidence Matrix',
+    content: 'Evidence Matrix fixture\n',
+    generatedByRunId: 'run-1',
+  });
+  recordTestArtifact(repository, {
+    stageKey: 'evidence',
+    artifactKey: 'not-search-protocol.md',
+    title: 'Unrelated Notes',
+    content: 'Unrelated notes\n',
+    generatedByRunId: 'run-1',
+  });
+  assert.throws(
+    () => repository.completeResearchStage('evidence'),
+    /Search Protocol|搜索协议/,
+  );
+  assert.throws(() => recordTestArtifact(repository, {
+    stageKey: 'evidence',
+    artifactKey: 'search-protocol.md',
+    title: 'Search Protocol',
+    content: '   ',
+    generatedByRunId: 'run-1',
+  }), /空|empty/);
+  recordTestArtifact(repository, {
+    stageKey: 'evidence',
+    artifactKey: 'search-protocol.md',
+    title: 'Search Protocol',
+    content: 'Search Protocol fixture\n',
+    generatedByRunId: 'run-1',
+  });
+  const completed = repository.completeResearchStage('evidence');
+  assert.equal(completed.project.stageGraph.currentStageKey, 'inquiry');
+});
+
+test('source changes reopen Evidence after a terminal stage graph', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  approveTestCharter(repository);
+  freezeEvidence(repository);
+  balanceEvidence(repository);
+  balanceEvidence(repository);
+  for (const key of ['evidence', 'inquiry', 'synthesis', 'manuscript', 'release']) {
+    repository.completeResearchStage(key);
+  }
+  assert.equal(repository.loadState().project.stageGraph.currentStageKey, null);
+
+  repository.registerSources({
+    sources: [sourceRecord({
+      id: 'source-3',
+      doi: '10.1000/terminal-change',
+      stableIdentifier: 'doi:10.1000/terminal-change',
+      localLocator: '.science/sources/terminal-change.md',
+    })],
+  });
+  const state = repository.loadState().project.stageGraph;
+  assert.equal(state.currentStageKey, 'evidence');
+  assert.equal(state.stages.find((stage) => stage.key === 'manuscript').status, 'pending');
+});
+
+test('evidence corrections and retractions do not revoke Evidence Freeze', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  approveTestCharter(repository);
+  freezeEvidence(repository);
+  repository.completeResearchStage('evidence');
+  const original = repository.loadState().evidence[0];
+  let state = repository.appendEvidence(evidenceEntry({
+    claim: 'The corrected claim remains reproducible.',
+    locator: 'line:14',
+    quote: 'The corrected claim remains reproducible.',
+    supersedesId: original.id,
+  }));
+  assert.equal(state.project.stageGraph.currentStageKey, 'inquiry');
+  const replacement = state.evidence.find((record) => record.supersedesId === original.id);
+  state = repository.retractEvidence({
+    id: replacement.id,
+    rationale: 'The corrected claim was withdrawn.',
+  });
+  assert.equal(state.project.stageGraph.currentStageKey, 'inquiry');
+});
+
+
+test('Release Audit blocks one-sided claims until evidence is balanced', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  approveTestCharter(repository);
+  freezeEvidence(repository);
+  const originalClaim = repository.loadState().claims.find((claim) => claim.text === evidenceEntry().claim);
+  repository.registerSources({
+    sources: [sourceRecord({
+      id: 'source-2',
+      doi: '10.1000/refute',
+      stableIdentifier: 'doi:10.1000/refute',
+      localLocator: '.science/sources/refute.md',
+    })],
+  });
+  repository.setSourceVerification({
+    id: 'source-2',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  const refuting = repository.appendEvidence(evidenceEntry({
+    sourceId: 'source-2',
+    claim: evidenceEntry().claim,
+    quote: 'A conflicting result was observed.',
+    locator: 'line:20',
+    relation: 'context',
+  }));
+  const refutingEvidence = refuting.evidence.find((record) => record.quote === 'A conflicting result was observed.');
+  for (const key of ['evidence', 'inquiry', 'synthesis', 'manuscript']) repository.completeResearchStage(key);
+  assert.throws(() => repository.completeResearchStage('release'), /Release Audit|单侧/);
+  repository.linkClaimEvidence({
+    claimId: originalClaim.id,
+    evidenceId: refutingEvidence.id,
+    relation: 'refutes',
+  });
+  const completed = repository.completeResearchStage('release');
+  assert.equal(completed.project.stageGraph.currentStageKey, null);
+});
+
+
+test('Paper Package reference binds exact current artifact versions', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  approveTestCharter(repository);
+  freezeEvidence(repository);
+  balanceEvidence(repository);
+  for (const key of ['evidence', 'inquiry', 'synthesis', 'manuscript', 'release']) repository.completeResearchStage(key);
+  const reference = repository.buildPaperPackageReference();
+  const state = repository.loadState();
+  assert.equal(reference.projectId, state.activeProjectId);
+  assert.equal(reference.stageArtifacts.length, 2);
+  for (const artifact of reference.stageArtifacts) {
+    const current = state.stageArtifacts.find((item) => item.id === artifact.artifactId);
+    assert.equal(artifact.versionId, current.currentVersionId);
+    assert.equal(artifact.contentHash, current.versions.find((version) => version.id === current.currentVersionId).contentHash);
+  }
+  assert.deepEqual(reference.claimAudit.oneSided, []);
 });

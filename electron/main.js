@@ -12,6 +12,8 @@ import { createDaemonManager } from './runtime.js';
 import { openProductRepository } from './product-repository.js';
 import { createAppLifecycle } from './app-lifecycle.js';
 import { readRunManifest } from './run-recovery.js';
+import { readVerifiedRunEvidence } from './run-evidence.js';
+import { createStageArtifactStore } from './stage-artifacts.js';
 import { captureSecretFromUser } from './native-secret-input.js';
 import { createImportAuthorizer } from './import-authorizer.js';
 import { resolveWorkspaceEntry } from './workspace-paths.js';
@@ -901,6 +903,75 @@ async function runAgent(payload, sender) {
   return runtimeManager.run(enrichedPayload, sender, researchWorkspace);
 }
 
+async function importCompletedRunEvidence(message) {
+  const projectId = productRepository.loadState().activeProjectId;
+  const workspace = productRepository.getActiveResearchWorkspacePath();
+  if (!projectId || !workspace) throw new Error('当前 Research Project 尚未绑定 Research Workspace。');
+  const evidence = await readVerifiedRunEvidence({
+    workspace,
+    runId: message?.runId,
+    projectId,
+  });
+  const result = productRepository.importRunEvidence({ runId: message.runId, entries: evidence.entries });
+  return {
+    evidenceImport: {
+      imported: result.imported,
+      skipped: result.skipped,
+      rejected: result.rejected.slice(0, 20),
+      malformedLines: evidence.malformedLines,
+    },
+  };
+}
+
+async function importCompletedRunArtifacts(message) {
+  const state = productRepository.loadState();
+  const workspace = productRepository.getActiveResearchWorkspacePath();
+  const stageKey = message?.run?.stageKey || state.project?.stageGraph?.currentStageKey;
+  if (!workspace || !stageKey || !Array.isArray(message?.artifacts) || !message.artifacts.length) {
+    return { imported: 0, skipped: 0 };
+  }
+  const store = createStageArtifactStore({ workspacePath: workspace, repository: productRepository });
+  let imported = 0;
+  let skipped = 0;
+  for (const artifact of message.artifacts.slice(0, 120)) {
+    const relativePath = String(artifact?.path || artifact?.relativePath || '').replace(/\\/g, '/');
+    if (!relativePath) continue;
+    const resolved = await resolveWorkspaceEntry(workspace, relativePath);
+    const body = await fs.readFile(resolved);
+    const contentHash = createHash('sha256').update(body).digest('hex');
+    const existing = productRepository.getStageArtifact({ stageKey, artifactKey: relativePath });
+    const current = existing?.versions.find((version) => version.id === existing.currentVersionId);
+    if (current?.contentHash === contentHash && current.generatedByRunId === message.runId) {
+      skipped += 1;
+      continue;
+    }
+    await store.writeVersion({
+      stageKey,
+      artifactKey: relativePath,
+      title: path.basename(relativePath).slice(0, 500),
+      content: body,
+      generatedByRunId: message.runId,
+    });
+    imported += 1;
+  }
+  return { imported, skipped };
+}
+
+async function handleCompletedRunResult(message) {
+  const result = {};
+  try {
+    Object.assign(result, await importCompletedRunEvidence(message));
+  } catch (error) {
+    result.evidenceImportError = error.message || 'Evidence Ledger import failed.';
+  }
+  try {
+    result.artifactImport = await importCompletedRunArtifacts(message);
+  } catch (error) {
+    result.artifactImportError = error.message || 'Stage Artifact import failed.';
+  }
+  return result;
+}
+
 async function cancelAgent(runId) {
   if (!runtimeManager) return { cancelled: false };
   return runtimeManager.cancel(runId);
@@ -1125,6 +1196,34 @@ function installIpc() {
   ipcMain.handle('sources:refresh-integrity', async (_event, id) => refreshProjectSource(id));
   ipcMain.handle('sources:accept-revision', async (_event, id) => acceptProjectSourceRevision(id));
   ipcMain.handle('sources:verify', async (_event, payload) => verifyProjectSource(payload));
+  ipcMain.handle('evidence:append', (_event, payload) => {
+    assertNoActiveResearchRun();
+    return productRepository.appendEvidence(payload);
+  });
+  ipcMain.handle('evidence:retract', (_event, payload) => {
+    assertNoActiveResearchRun();
+    return productRepository.retractEvidence(payload);
+  });
+  ipcMain.handle('claims:record', (_event, payload) => {
+    assertNoActiveResearchRun();
+    return productRepository.recordClaim(payload);
+  });
+  ipcMain.handle('claims:link-evidence', (_event, payload) => {
+    assertNoActiveResearchRun();
+    return productRepository.linkClaimEvidence(payload);
+  });
+  ipcMain.handle('paper-package:build-reference', () => productRepository.buildPaperPackageReference());
+  ipcMain.handle('artifacts:write-version', async (_event, payload) => {
+    assertNoActiveResearchRun();
+    const workspace = productRepository.getActiveResearchWorkspacePath();
+    if (!workspace) throw new Error('当前 Research Project 尚未绑定 Research Workspace。');
+    const content = Buffer.from(String(payload?.content ?? ''), 'utf8');
+    if (content.length > 5 * 1024 * 1024) throw new Error('Artifact 内容不能超过 5 MB。');
+    return createStageArtifactStore({ workspacePath: workspace, repository: productRepository }).writeVersion({
+      ...payload,
+      content,
+    });
+  });
   ipcMain.handle('agent:run', async (event, payload) => runAgent(payload, event.sender));
   ipcMain.handle('agent:cancel', async (_event, runId) => cancelAgent(runId));
   ipcMain.handle('research:recover-run', async (_event, payload) => {
@@ -1209,6 +1308,7 @@ if (!singleInstance) {
       pythonExecutable,
       readConfigFile: () => getConfigStore().read(),
       defaultMaxTokens: DEFAULT_MAX_TOKENS,
+      onRunResult: handleCompletedRunResult,
     });
     installIpc();
     createWindow();

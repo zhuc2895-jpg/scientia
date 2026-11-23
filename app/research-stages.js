@@ -75,12 +75,26 @@ function normalizeVersion(value) {
   return Number.isInteger(version) && version > 0 ? version : null;
 }
 
+function normalizeArtifactVersions(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      artifactId: typeof item.artifactId === 'string' ? item.artifactId : '',
+      versionId: typeof item.versionId === 'string' ? item.versionId : '',
+      versionNumber: normalizeVersion(item.versionNumber),
+      contentHash: typeof item.contentHash === 'string' ? item.contentHash.toLowerCase() : '',
+    }))
+    .filter((item) => item.artifactId && item.versionId && item.versionNumber && item.contentHash);
+}
+
 function createResearchStageRecord({
   status,
   updatedAt = null,
   completedAt = null,
   notApplicableReason = null,
   charterVersion = null,
+  artifactVersions = [],
 }) {
   const normalizedUpdatedAt = normalizeStoredTimestamp(updatedAt);
   return {
@@ -91,6 +105,7 @@ function createResearchStageRecord({
       : null,
     notApplicableReason: status === 'not-applicable' ? notApplicableReason : null,
     charterVersion: status === 'completed' ? normalizeVersion(charterVersion) : null,
+    artifactVersions: status === 'completed' ? normalizeArtifactVersions(artifactVersions) : [],
   };
 }
 
@@ -103,6 +118,7 @@ function normalizeRecord(record) {
       updatedAt,
       completedAt: record.completedAt,
       charterVersion: record.charterVersion,
+      artifactVersions: record.artifactVersions,
     });
   }
   if (record.status === 'not-applicable' || record.status === 'not_applicable') {
@@ -183,6 +199,7 @@ export function completeResearchStage(state, stageKey, {
   completedAt = new Date().toISOString(),
   charterApproved = false,
   charterVersion = null,
+  artifactVersions = [],
 } = {}) {
   const key = normalizeStageKey(stageKey);
   if (key === SCOPING_STAGE_KEY && !charterApproved) {
@@ -202,6 +219,7 @@ export function completeResearchStage(state, stageKey, {
         status: 'completed',
         updatedAt,
         charterVersion: key === SCOPING_STAGE_KEY ? charterVersion : null,
+        artifactVersions,
       }),
     },
   };
@@ -212,6 +230,9 @@ export function markResearchStageNotApplicable(state, stageKey, reason, { marked
   const key = normalizeStageKey(stageKey);
   if (key === SCOPING_STAGE_KEY) {
     throw new Error('Scoping 需要批准的 Research Charter，不能标记为不适用。');
+  }
+  if (key === 'evidence') {
+    throw new Error('Evidence Freeze 是强制 Gate，Evidence 不能标记为不适用。');
   }
   const normalizedReason = normalizeReason(reason);
   const normalized = normalizeResearchStageState(state);
@@ -297,6 +318,7 @@ export function buildResearchStageGraph(value, { charterApproved = false, charte
       completedAt: record?.completedAt || null,
       notApplicableReason: record?.notApplicableReason || null,
       charterVersion: record?.charterVersion || null,
+      artifactVersions: record?.artifactVersions || [],
     };
   });
   const currentStage = stages.find((stage) => stage.isCurrent) || null;
