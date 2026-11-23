@@ -12,16 +12,21 @@
       "exclude_namespaces": [],
       "include_tables": [
         "app_state",
+        "artifact_versions",
         "checkpoints",
+        "claim_evidence_links",
+        "claims",
         "conversations",
-        "projects"
+        "evidence_records",
+        "projects",
+        "stage_artifacts"
       ],
       "exclude_tables": [],
       "case_semantics": {
         "identifier_case": "preserve_ascii_case_insensitive"
       },
       "evidence_version": "database-evidence/v1",
-      "source_snapshot_sha256": "d2b18c67d3c14ece2fd51e0246b59fe67f56a2e0062f3f8da7997b629e865f9c",
+      "source_snapshot_sha256": "7c867dec1a79a51e981a24046698c239077dc44eb240d4674eecf0bf16c43646",
       "tables": [
         {
           "object_ref": "database://scientia_product/main/app_state",
@@ -33,6 +38,19 @@
             "foreign_keys": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
             "checks": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
             "indexes": "f64d9404b763fe26404fcc1768855336f65d7db9480f93a4c73c52ffc31dcf92",
+            "partition": "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed"
+          }
+        },
+        {
+          "object_ref": "database://scientia_product/main/artifact_versions",
+          "table_evidence_sha256": "2a62e0a94164770c1d5718ccb558958aef1e2e01957b9ae03ca45ba0c97b9d0c",
+          "component_hashes": {
+            "columns": "8ee834d542159b64ea3b25a5f6835f1310dd6a492aa588c343c3e1e3ffd1768d",
+            "primary_key": "72600e39cee054d3648366236e95614b07942c37d7913e85a2b0be9ad3abe0ed",
+            "unique_constraints": "31f43546fad4b50092eb303ad691f6b5dbd236ba5f74fa3152f9187dfdb63701",
+            "foreign_keys": "2781a9427bc20da28b26e8603c553f6b8438ac2d51d30f0daac25af133456b24",
+            "checks": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+            "indexes": "dc0f122abfae4fd1b1a3b3c0af87dedd9a54f599d7964bc1a59236699000b4ad",
             "partition": "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed"
           }
         },
@@ -50,6 +68,32 @@
           }
         },
         {
+          "object_ref": "database://scientia_product/main/claim_evidence_links",
+          "table_evidence_sha256": "4a0fa94c8db8012dfc590fd8539c765e95d94a5ed63764970cd21fdb14432481",
+          "component_hashes": {
+            "columns": "aa4968667d175fd1128bf33bb1856ffd1b8cb53f675cc90b51c238d57f963d1e",
+            "primary_key": "72600e39cee054d3648366236e95614b07942c37d7913e85a2b0be9ad3abe0ed",
+            "unique_constraints": "979bdfa25c4881737da2e9aa656717d318fd246107ca597a8b3652a37b7f9be9",
+            "foreign_keys": "dfafb6b75d918414a5ebc0de36477611a8b6b37912246307a6e5d21a7f906349",
+            "checks": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+            "indexes": "a26e2267c01699708d7f1d3b17682a680c72b1f261b2b0074c8be265d391ac00",
+            "partition": "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed"
+          }
+        },
+        {
+          "object_ref": "database://scientia_product/main/claims",
+          "table_evidence_sha256": "a12c6307509b6e2f69385707e3859ed885bce908cda2b556e65d1d510ecbc516",
+          "component_hashes": {
+            "columns": "d71e524a8a9dce0e982595b18507259f3dc6e94d1e9fc4ab3c80bad6d16b1bb3",
+            "primary_key": "72600e39cee054d3648366236e95614b07942c37d7913e85a2b0be9ad3abe0ed",
+            "unique_constraints": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+            "foreign_keys": "428465851dff9a7139fd8017e6027658e0e3cf15d605fd2dcb56857fb8590acb",
+            "checks": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+            "indexes": "0e0089ac4e9981dad97975d85a076c6f8e20f8d395ce75a3babf7824a950dfac",
+            "partition": "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed"
+          }
+        },
+        {
           "object_ref": "database://scientia_product/main/conversations",
           "table_evidence_sha256": "1164d6f209534f6d9b7c0820275b3aedf884f3d45d9e59765c9805c4a07b18d4",
           "component_hashes": {
@@ -63,6 +107,19 @@
           }
         },
         {
+          "object_ref": "database://scientia_product/main/evidence_records",
+          "table_evidence_sha256": "fcce1da6c0f1289ce49b71bfca5f9c39a53ffbcb764c45554349d54f47782567",
+          "component_hashes": {
+            "columns": "4f168332ba1413d4f71e84d931fab7bac94935aca49f554bba7f33ed0dbe5ad9",
+            "primary_key": "72600e39cee054d3648366236e95614b07942c37d7913e85a2b0be9ad3abe0ed",
+            "unique_constraints": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+            "foreign_keys": "428465851dff9a7139fd8017e6027658e0e3cf15d605fd2dcb56857fb8590acb",
+            "checks": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+            "indexes": "9aed241355deea8a66ca18d4b8337c3fa3bc06c186ad804185cd13cfaa69bc65",
+            "partition": "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed"
+          }
+        },
+        {
           "object_ref": "database://scientia_product/main/projects",
           "table_evidence_sha256": "4f2fdcce5d5ff0dfed5a78c83382efeeeedea9a3850e549dd6ab119a1bba0303",
           "component_hashes": {
@@ -72,6 +129,19 @@
             "foreign_keys": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
             "checks": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
             "indexes": "b701b3edbe4a96e64e40b5ee9b9082231074916a01da15745e2ed76691dbda34",
+            "partition": "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed"
+          }
+        },
+        {
+          "object_ref": "database://scientia_product/main/stage_artifacts",
+          "table_evidence_sha256": "5a4d90bb7f4f324a8fe05d237bacf99c7be99a23be8ecf3c32d699fd0ef53b8c",
+          "component_hashes": {
+            "columns": "2dce7af555a16d555872c0cda7c938cbd0406ad7e72bc7811b565b4f66a27f53",
+            "primary_key": "72600e39cee054d3648366236e95614b07942c37d7913e85a2b0be9ad3abe0ed",
+            "unique_constraints": "1799ad110abed1083c6c870460823efb772891cbd4fd0b4790ae9fd8c4aac03d",
+            "foreign_keys": "428465851dff9a7139fd8017e6027658e0e3cf15d605fd2dcb56857fb8590acb",
+            "checks": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+            "indexes": "e3b6c6b9fed15282c8e33e4d4f8c3072570e1546ffdd03fc20592e93fe1465f6",
             "partition": "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed"
           }
         }

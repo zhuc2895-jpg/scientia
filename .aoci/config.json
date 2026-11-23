@@ -355,9 +355,14 @@
       ],
       "include_tables": [
         "app_state",
+        "artifact_versions",
         "checkpoints",
+        "claim_evidence_links",
+        "claims",
         "conversations",
-        "projects"
+        "evidence_records",
+        "projects",
+        "stage_artifacts"
       ],
       "connect_timeout_seconds": 10,
       "query_timeout_seconds": 30,
