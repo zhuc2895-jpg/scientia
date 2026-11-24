@@ -9,6 +9,7 @@ import {
   isUnfinishedResearchRun,
   recoverInterruptedResearchRun,
   resolveModelRouting,
+  requiresModelApiKey,
   runtimeEventTransition,
   transitionResearchRun,
 } from '../../app/research-run.js';
@@ -167,6 +168,13 @@ test('model routing records configured provider and profile instead of global co
     profile: 'sdk-minimal',
     mode: 'auto',
   });
+});
+
+test('only the DeepSeek provider requires the DeepSeek API key', () => {
+  assert.equal(requiresModelApiKey({}), true);
+  assert.equal(requiresModelApiKey({ baseUrl: 'http://127.0.0.1:11434/v1' }), false);
+  assert.equal(requiresModelApiKey({ provider: 'local-provider' }), false);
+  assert.equal(requiresModelApiKey({ provider: 'deepseek-official' }), true);
 });
 
 test('partial audit metadata updates preserve existing Project context', () => {

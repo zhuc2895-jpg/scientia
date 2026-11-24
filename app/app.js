@@ -31,7 +31,7 @@ import {
   recoverInterruptedRuns,
   tryNormalizeConversation,
 } from './conversation-state.js';
-import { isRunAwaitingResolution } from './research-run.js';
+import { isRunAwaitingResolution, requiresModelApiKey } from './research-run.js';
 
 const bridge = window.scienceAgent ?? createPreviewBridge();
 const isPreview = !window.scienceAgent;
@@ -1157,7 +1157,7 @@ async function refreshWorkspace() {
 }
 
 function applyRuntimeState() {
-  const configured = Boolean(state.config?.apiKeyPresent && state.config?.harnessInstalled);
+  const configured = Boolean((!requiresModelApiKey(state.config) || state.config?.apiKeyPresent) && state.config?.harnessInstalled);
   const daemonState = state.daemon?.state || state.config?.daemon?.state || 'unconfigured';
   const busy = Boolean(state.activeRun) || daemonState === 'running';
   const starting = configured && ['starting', 'restarting'].includes(daemonState);
@@ -1674,9 +1674,9 @@ async function sendResearchTask({ promptOverride = null, displayContent = null, 
   if (state.activeRun) return;
   const text = (promptOverride ?? els.prompt.value).trim();
   if (!text && !state.pendingAttachments.length) return;
-  if (!state.config?.apiKeyPresent) {
+  if (requiresModelApiKey(state.config) && !state.config?.apiKeyPresent) {
     openSettings();
-    showToast('请先配置 DeepSeek API Key。');
+    showToast('请先配置当前 Model Provider 的 API Key。');
     return;
   }
   if (!state.config?.harnessInstalled) {
@@ -2522,7 +2522,7 @@ async function init() {
 
   if (!isPreview && (
     state.requiresResearchWorkspaceBinding
-    || !state.config?.apiKeyPresent
+    || (requiresModelApiKey(state.config) && !state.config?.apiKeyPresent)
     || !state.config?.harnessInstalled
   )) {
     setTimeout(openSettings, 350);

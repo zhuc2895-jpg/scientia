@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BrowserWindow } from 'electron';
 
-import { resolveModelRouting } from '../app/research-run.js';
+import { requiresModelApiKey, resolveModelRouting } from '../app/research-run.js';
 
 const RESTART_DELAYS = [1000, 2000, 5000, 10000, 30000];
 
@@ -132,7 +132,7 @@ export function createDaemonManager({
     const config = await readConfigFile();
     const routing = resolveModelRouting(config);
     const apiKey = getApiKey();
-    if (!apiKey && routing.provider === 'deepseek-official') {
+    if (!apiKey && requiresModelApiKey(config)) {
       setState({ state: 'unconfigured', activeRunId: null, pid: null });
       return false;
     }

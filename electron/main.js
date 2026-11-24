@@ -93,6 +93,7 @@ function publicConfig(config, harness) {
   return {
     baseUrl: config.baseUrl || '',
     model: config.model || DEFAULT_MODEL,
+    provider: resolveModelRouting(config).provider,
     maxTokens: Number(config.maxTokens) || DEFAULT_MAX_TOKENS,
     workspace: productRepository?.getActiveResearchWorkspacePath() || '',
     apiKeyPresent: Boolean(sessionApiKey),

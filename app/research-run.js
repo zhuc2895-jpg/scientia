@@ -97,6 +97,10 @@ export function resolveModelRouting(config = {}, mode = 'auto') {
   };
 }
 
+export function requiresModelApiKey(config = {}) {
+  return resolveModelRouting(config).provider === 'deepseek-official';
+}
+
 function compactPatch(value) {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
 }
