@@ -12,7 +12,7 @@ import { createDaemonManager } from './runtime.js';
 import { openProductRepository } from './product-repository.js';
 import { createAppLifecycle } from './app-lifecycle.js';
 import { readRunManifest } from './run-recovery.js';
-import { readVerifiedRunEvidence } from './run-evidence.js';
+import { readVerifiedRunEvidence, verifyRunEvidenceEntries } from './run-evidence.js';
 import { createStageArtifactStore } from './stage-artifacts.js';
 import { captureSecretFromUser } from './native-secret-input.js';
 import { createImportAuthorizer } from './import-authorizer.js';
@@ -912,7 +912,12 @@ async function importCompletedRunEvidence(message) {
     runId: message?.runId,
     projectId,
   });
-  const result = productRepository.importRunEvidence({ runId: message.runId, entries: evidence.entries });
+  const entries = await verifyRunEvidenceEntries({
+    workspace,
+    sources: productRepository.loadState().sources,
+    entries: evidence.entries,
+  });
+  const result = productRepository.importRunEvidence({ runId: message.runId, entries });
   return {
     evidenceImport: {
       imported: result.imported,
@@ -921,6 +926,56 @@ async function importCompletedRunEvidence(message) {
       malformedLines: evidence.malformedLines,
     },
   };
+}
+
+async function appendProjectEvidence(payload = {}) {
+  const state = productRepository.loadState();
+  const workspace = productRepository.getActiveResearchWorkspacePath();
+  if (!workspace) throw new Error('当前 Research Project 尚未绑定 Research Workspace。');
+  const source = productRepository.getSource(payload.sourceId);
+  if (!source) throw new Error('Evidence 必须引用当前 Research Project 中的 Source Record。');
+  const [entry] = await verifyRunEvidenceEntries({
+    workspace,
+    sources: [source],
+    entries: [{
+      ...payload,
+      source: source.id,
+      sourceContentHash: source.observedContentHash || source.contentHash,
+    }],
+  });
+  return productRepository.appendEvidence(entry);
+}
+
+async function reverifyProjectEvidence({ id } = {}) {
+  const record = productRepository.getEvidence(id);
+  if (!record) throw new Error('要重新核验的 Evidence Record 不存在。');
+  const source = productRepository.getSource(record.sourceId);
+  if (!source) throw new Error('依赖的 Source Record 已移除，无法重新核验。');
+  if (source.freshnessState !== 'current') throw new Error('Source 内容仍为 stale；请先刷新并接受当前版本。');
+  if (source.verificationState !== 'verified') throw new Error('Source 尚未重新核验；请先完成 Source 核验。');
+  const workspace = productRepository.getActiveResearchWorkspacePath();
+  if (!workspace) throw new Error('当前 Research Project 尚未绑定 Research Workspace。');
+  const [entry] = await verifyRunEvidenceEntries({
+    workspace,
+    sources: [source],
+    entries: [{
+      claim: record.claim,
+      locator: record.locator,
+      quote: record.quote,
+      confidence: record.confidence,
+      relation: record.relation,
+      citationNumber: record.citationNumber,
+      sourceId: source.id,
+      source: source.id,
+      sourceContentHash: source.observedContentHash || source.contentHash,
+      supersedesId: record.id,
+      metadata: {
+        ...record.metadata,
+        reverifiedAt: new Date().toISOString(),
+      },
+    }],
+  });
+  return productRepository.appendEvidence(entry);
 }
 
 async function importCompletedRunArtifacts(message) {
@@ -1196,9 +1251,13 @@ function installIpc() {
   ipcMain.handle('sources:refresh-integrity', async (_event, id) => refreshProjectSource(id));
   ipcMain.handle('sources:accept-revision', async (_event, id) => acceptProjectSourceRevision(id));
   ipcMain.handle('sources:verify', async (_event, payload) => verifyProjectSource(payload));
-  ipcMain.handle('evidence:append', (_event, payload) => {
+  ipcMain.handle('evidence:append', async (_event, payload) => {
     assertNoActiveResearchRun();
-    return productRepository.appendEvidence(payload);
+    return appendProjectEvidence(payload);
+  });
+  ipcMain.handle('evidence:reverify', async (_event, payload) => {
+    assertNoActiveResearchRun();
+    return reverifyProjectEvidence(payload);
   });
   ipcMain.handle('evidence:retract', (_event, payload) => {
     assertNoActiveResearchRun();

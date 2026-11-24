@@ -1,8 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { evidenceSourceStatus } from '../app/evidence-ledger.js';
+import { sourceReferenceMatches } from '../app/source-library.js';
 import { isWithin } from './path-boundary.js';
 import { findRunManifestByRunId } from './run-recovery.js';
+import { verifySourceEvidence } from './source-verification.js';
 
 export function parseEvidenceLedger(value, limit = 10000) {
   const entries = [];
@@ -51,4 +54,98 @@ export async function readVerifiedRunEvidence({ workspace, runId, projectId }) {
     entries: parsed.entries.slice(evidenceBefore),
     malformedLines: parsed.malformedLines,
   };
+}
+
+function sourceStatusError(status) {
+  if (status === 'stale') return 'Source 已过期；请刷新内容并重新核验后再引用。';
+  if (status === 'unverified') return 'Source 尚未完成元数据与全文核验。';
+  if (status === 'hash-mismatch') return 'Source 当前内容哈希与登记版本不一致。';
+  return 'Source 不可用于核验。';
+}
+
+function baseMetadata(entry) {
+  const { deterministicVerification, verificationError, ...metadata } = entry?.metadata && typeof entry.metadata === 'object' && !Array.isArray(entry.metadata)
+    ? entry.metadata
+    : {};
+  return metadata;
+}
+
+function requestedVerificationState(entry) {
+  return ['verified', 'partial', 'unverified'].includes(entry?.verificationState)
+    ? entry.verificationState
+    : 'verified';
+}
+
+function verifiedEntry(entry, source, verification) {
+  const requested = requestedVerificationState(entry);
+  return {
+    ...entry,
+    sourceId: source.id,
+    sourceContentHash: verification.contentHash,
+    verificationState: requested === 'partial' || requested === 'unverified' ? requested : 'verified',
+    metadata: {
+      ...baseMetadata(entry),
+      deterministicVerification: verification,
+    },
+  };
+}
+
+function unverifiedEntry(entry, source, message) {
+  return {
+    ...entry,
+    ...(source ? {
+      sourceId: source.id,
+      sourceContentHash: String(source.observedContentHash || source.contentHash || '').trim().toLowerCase(),
+    } : {}),
+    verificationState: 'unverified',
+    metadata: {
+      ...baseMetadata(entry),
+      verificationError: message,
+    },
+  };
+}
+
+export async function verifyRunEvidenceEntries({ workspace, sources = [], entries = [] } = {}) {
+  if (!Array.isArray(sources)) throw new Error('Source Library 快照格式无效。');
+  if (!Array.isArray(entries)) throw new Error('Evidence Ledger 条目格式无效。');
+  const verifiedEntries = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      verifiedEntries.push(unverifiedEntry(entry, null, 'Evidence 条目必须是对象。'));
+      continue;
+    }
+    const reference = typeof entry.source === 'string' ? entry.source.trim() : '';
+    if (!reference) {
+      verifiedEntries.push(unverifiedEntry(entry, null, 'Evidence source 不能为空。'));
+      continue;
+    }
+    const matches = sources.filter((source) => sourceReferenceMatches(reference, source));
+    if (matches.length !== 1) {
+      verifiedEntries.push(unverifiedEntry(
+        entry,
+        null,
+        matches.length ? 'Evidence source 引用存在歧义，请使用 DOI、URL、citekey 或完整路径。' : 'Evidence source 未登记在当前 Research Project 的 Source Library 中。',
+      ));
+      continue;
+    }
+    const source = matches[0];
+    const sourceStatus = evidenceSourceStatus(source, entry.sourceContentHash);
+    if (sourceStatus !== 'valid') {
+      verifiedEntries.push(unverifiedEntry(entry, source, sourceStatusError(sourceStatus)));
+      continue;
+    }
+    try {
+      const verification = await verifySourceEvidence({
+        workspacePath: workspace,
+        source,
+        locator: entry.locator,
+        quote: entry.quote,
+        claim: entry.claim,
+      });
+      verifiedEntries.push(verifiedEntry(entry, source, verification));
+    } catch (error) {
+      verifiedEntries.push(unverifiedEntry(entry, source, error.message || 'Evidence 未能通过确定性核验。'));
+    }
+  }
+  return verifiedEntries;
 }

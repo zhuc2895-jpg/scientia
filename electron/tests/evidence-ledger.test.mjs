@@ -3,11 +3,13 @@ import test from 'node:test';
 
 import {
   auditClaimEvidence,
+  EVIDENCE_STATUS_EXPLANATIONS,
   evidenceFreezeState,
   evidenceRecordStatus,
   normalizeEvidenceInput,
   summarizeEvidenceLedger,
 } from '../../app/evidence-ledger.js';
+import { renderEvidenceLedgerView } from '../../app/evidence-ledger-view.js';
 
 const sources = [
   {
@@ -122,6 +124,23 @@ test('Evidence Freeze is visible only when the Evidence stage is completed', () 
   assert.equal(evidenceFreezeState(graph('current')).frozen, false);
   assert.equal(evidenceFreezeState(graph('current')).label, 'Evidence 可继续变更');
   assert.equal(evidenceFreezeState(graph('not-applicable')).state, 'not-applicable');
+});
+
+test('ledger view displays confidence and actionable verification explanations', () => {
+  const view = renderEvidenceLedgerView({
+    evidence: [record({
+      verificationState: 'unverified',
+      metadata: { verificationError: '短引文未出现在 locator 指向的来源内容中。' },
+    })],
+    sources,
+    claims: [],
+  });
+
+  assert.match(view.html, /未核验/);
+  assert.match(view.html, /高置信/);
+  assert.match(view.html, /短引文未出现在 locator/);
+  assert.match(view.html, /data-reverify-evidence/);
+  assert.match(EVIDENCE_STATUS_EXPLANATIONS.stale, /刷新|重新核验/);
 });
 
 

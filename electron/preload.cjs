@@ -54,6 +54,7 @@ contextBridge.exposeInMainWorld('scienceAgent', {
   sourceAcceptRevision: (id) => ipcRenderer.invoke('sources:accept-revision', id),
   sourceVerify: (payload) => ipcRenderer.invoke('sources:verify', payload),
   evidenceAppend: (payload) => ipcRenderer.invoke('evidence:append', payload),
+  evidenceReverify: (payload) => ipcRenderer.invoke('evidence:reverify', payload),
   evidenceRetract: (payload) => ipcRenderer.invoke('evidence:retract', payload),
   claimRecord: (payload) => ipcRenderer.invoke('claims:record', payload),
   claimLinkEvidence: (payload) => ipcRenderer.invoke('claims:link-evidence', payload),

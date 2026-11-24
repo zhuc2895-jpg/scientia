@@ -86,6 +86,23 @@ test('source verification refuses content that no longer matches the recorded ha
   );
 });
 
+test('source verification reports missing full text with an actionable error', async (t) => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-source-verification-missing-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const relativeLocator = '.science/sources/missing.md';
+
+  await assert.rejects(
+    verifySourceEvidence({
+      workspacePath: workspace,
+      source: resolvedSource('a'.repeat(64), { localLocator: relativeLocator }),
+      locator: 'line:1',
+      quote: 'missing evidence',
+      claim: 'The missing evidence supports the claim.',
+    }),
+    /全文|读取/,
+  );
+});
+
 test('source verification resolves PDF page locators against extracted page text', async (t) => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-source-verification-'));
   t.after(() => rmSync(workspace, { recursive: true, force: true }));

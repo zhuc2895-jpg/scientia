@@ -2258,6 +2258,14 @@ function bindEvents() {
   });
 
   els.evidenceList.addEventListener('click', async (event) => {
+    const reverifyButton = event.target.closest('[data-reverify-evidence]');
+    if (reverifyButton) {
+      await applyEvidenceMutation(
+        () => bridge.evidenceReverify({ id: reverifyButton.dataset.reverifyEvidence }),
+        'Evidence Record 已重新核验并追加新版本。',
+      );
+      return;
+    }
     const correctButton = event.target.closest('[data-correct-evidence]');
     if (correctButton) {
       const record = state.evidence.find((item) => item.id === correctButton.dataset.correctEvidence);

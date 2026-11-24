@@ -114,9 +114,20 @@ export async function verifySourceEvidence({
   const relativeLocator = source.localLocator.split('#')[0];
   const sourcePath = path.resolve(workspacePath, relativeLocator);
   if (!isWithin(workspacePath, sourcePath)) throw new Error('Source local locator 不在当前 Research Workspace 中。');
-  const [realWorkspace, realSource] = await Promise.all([fs.realpath(workspacePath), fs.realpath(sourcePath)]);
+  const realWorkspace = await fs.realpath(workspacePath);
+  let realSource;
+  try {
+    realSource = await fs.realpath(sourcePath);
+  } catch {
+    throw new Error('无法读取 Source 全文；请刷新来源内容或重新导入后再核验。');
+  }
   if (!isWithin(realWorkspace, realSource)) throw new Error('Source local locator 指向当前 Research Workspace 之外。');
-  const bytes = await fs.readFile(realSource);
+  let bytes;
+  try {
+    bytes = await fs.readFile(realSource);
+  } catch {
+    throw new Error('无法读取 Source 全文；请刷新来源内容或重新导入后再核验。');
+  }
   const contentHash = createHash('sha256').update(bytes).digest('hex');
   const expectedHash = String(source.observedContentHash || source.contentHash || '').toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(expectedHash)) throw new Error('Source Record 缺少内容哈希。');

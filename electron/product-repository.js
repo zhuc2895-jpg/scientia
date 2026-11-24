@@ -1423,6 +1423,24 @@ export function openProductRepository({ databasePath }) {
     return String(source.observedContentHash || source.contentHash).trim().toLowerCase();
   }
 
+  function deterministicVerificationMatches(entry, contentHash) {
+    const verification = entry?.metadata?.deterministicVerification;
+    if (!verification || typeof verification !== 'object' || Array.isArray(verification)) return false;
+    const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+    return String(verification.contentHash || '').trim().toLowerCase() === contentHash
+      && normalize(verification.locator) === normalize(entry.locator)
+      && normalize(verification.quote) === normalize(entry.quote)
+      && normalize(verification.claim) === normalize(entry.claim);
+  }
+
+  function importedEvidenceVerificationState(entry, contentHash) {
+    const requested = ['verified', 'partial', 'unverified'].includes(entry.verificationState)
+      ? entry.verificationState
+      : 'unverified';
+    if (requested === 'partial' || requested === 'unverified') return requested;
+    return deterministicVerificationMatches(entry, contentHash) ? 'verified' : 'unverified';
+  }
+
   function evidenceRecordForProject(projectId, id) {
     if (typeof id !== 'string' || !id.trim()) return null;
     const row = selectEvidenceById.get(id.trim(), projectId);
@@ -1495,9 +1513,13 @@ export function openProductRepository({ databasePath }) {
       ? value.sourceReference.trim().slice(0, 2000)
       : evidenceSourceReference(source);
     const sourceTitle = target?.sourceTitle || source.title;
-    const verificationState = ['verified', 'partial', 'unverified'].includes(value.verificationState)
-      ? value.verificationState
-      : 'verified';
+    const verificationState = value.verificationState === 'partial'
+      ? 'partial'
+      : value.verificationState === 'unverified'
+        ? 'unverified'
+        : deterministicVerificationMatches(value, contentHash)
+          ? 'verified'
+          : 'unverified';
     const metadata = value.metadata && typeof value.metadata === 'object' && !Array.isArray(value.metadata)
       ? value.metadata
       : {};
@@ -1662,12 +1684,13 @@ export function openProductRepository({ databasePath }) {
           const source = sourceMatches[0];
           const contentHash = typeof entry.sourceContentHash === 'string' ? entry.sourceContentHash.trim() : '';
           assertEvidenceSource(source, contentHash);
+          const verificationState = importedEvidenceVerificationState(entry, contentHash);
           appendEvidenceInternal(project, {
             ...entry,
             sourceId: source.id,
             sourceReference: reference,
             sourceContentHash: contentHash,
-            verificationState: 'verified',
+            verificationState,
             runId: normalizedRunId,
             runEntryIndex: index,
             metadata: {
@@ -1912,6 +1935,12 @@ export function openProductRepository({ databasePath }) {
     return row ? deserializeSource(row) : null;
   }
 
+  function getEvidence(id) {
+    assertOpen();
+    const project = assertActiveProject();
+    return evidenceRecordForProject(project.id, id);
+  }
+
   function getConversationActiveSourceIds(conversationId) {
     assertOpen();
     const { project, conversationRow } = assertConversationInActiveProject(conversationId);
@@ -2114,6 +2143,7 @@ export function openProductRepository({ databasePath }) {
     listPendingCheckpoints: listPendingCheckpointRecords,
     registerSources,
     getSource,
+    getEvidence,
     setSourceVerification,
     refreshSourceIntegrity,
     appendEvidence,

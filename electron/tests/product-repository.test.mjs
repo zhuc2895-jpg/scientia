@@ -1745,7 +1745,7 @@ test('cancelling a pending external action clears it from recovery', (t) => {
 });
 
 function evidenceEntry(overrides = {}) {
-  return {
+  const entry = {
     sourceId: 'source-1',
     claim: 'The trial reports a reproducible improvement.',
     locator: 'line:12',
@@ -1753,6 +1753,18 @@ function evidenceEntry(overrides = {}) {
     confidence: 'high',
     relation: 'supports',
     ...overrides,
+  };
+  return {
+    ...entry,
+    metadata: {
+      ...(entry.metadata || {}),
+      deterministicVerification: {
+        locator: entry.locator,
+        quote: entry.quote,
+        claim: entry.claim,
+        contentHash: entry.sourceContentHash || 'a'.repeat(64),
+      },
+    },
   };
 }
 
@@ -1940,12 +1952,70 @@ test('run evidence import is idempotent and resolves registered source reference
   assert.equal(first.skipped, 0);
   assert.equal(first.state.evidence.length, 2);
   assert.equal(first.state.evidence[0].runId, 'run-1');
+  assert.equal(first.state.evidence[0].verificationState, 'unverified');
   assert.equal(first.state.evidence.some((record) => record.citationNumber === 2), true);
 
   const second = repository.importRunEvidence({ runId: 'run-1', entries });
   assert.equal(second.imported, 0);
   assert.equal(second.skipped, 2);
   assert.equal(second.state.evidence.length, 2);
+});
+
+test('run evidence cannot self-promote to verified without deterministic proof', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  const result = repository.importRunEvidence({
+    runId: 'run-self-asserted',
+    entries: [{
+      claim: 'A model-authored claim.',
+      source: 'doi:10.1000/trial',
+      sourceContentHash: 'a'.repeat(64),
+      locator: 'line:12',
+      quote: 'Model-authored quotation.',
+      confidence: 'high',
+      verificationState: 'verified',
+    }],
+  });
+
+  assert.equal(result.imported, 1);
+  assert.equal(result.state.evidence[0].verificationState, 'unverified');
+  assert.equal(result.state.evidenceSummary.verified, 0);
+  assert.equal(result.state.evidenceSummary.unverified, 1);
+});
+
+test('direct evidence append also requires deterministic proof for verified status', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  const state = repository.appendEvidence({
+    ...evidenceEntry(),
+    verificationState: 'verified',
+    metadata: {},
+  });
+
+  assert.equal(state.evidence[0].verificationState, 'unverified');
+  assert.equal(repository.getEvidence(state.evidence[0].id).verificationState, 'unverified');
 });
 
 test('run evidence import rejects ambiguous basename-only source references', (t) => {

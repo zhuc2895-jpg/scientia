@@ -11,6 +11,25 @@ export const EVIDENCE_STATUS_LABELS = Object.freeze({
   invalid: '无效记录',
 });
 
+export const EVIDENCE_STATUS_EXPLANATIONS = Object.freeze({
+  verified: '定位、短引文与当前内容哈希均已核验。',
+  partial: '目前只有部分证据支持该主张；请核对全文定位或补充证据。',
+  unverified: '尚未通过定位、短引文与内容哈希的确定性核验。',
+  stale: '来源内容已变化；请刷新来源并重新核验依赖证据。',
+  'source-missing': '来源已从 Source Library 移除；请重新登记来源。',
+  'hash-mismatch': '证据绑定的是旧内容版本；请重新核验当前版本。',
+  superseded: '该证据已被后续更正记录替代。',
+  retracted: '该证据已被撤回，不再可用于支持主张。',
+  retraction: '这是一条撤回审计记录。',
+  invalid: '证据记录结构无效；请重新采集。',
+});
+
+export const EVIDENCE_CONFIDENCE_LABELS = Object.freeze({
+  high: '高置信',
+  medium: '中置信',
+  low: '低置信',
+});
+
 export const EVIDENCE_RELATIONS = Object.freeze(['supports', 'refutes', 'mixed', 'context']);
 export const EVIDENCE_RELATION_LABELS = Object.freeze({
   supports: '支持',
