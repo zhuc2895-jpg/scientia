@@ -954,7 +954,7 @@ function freezeEvidence(repository) {
     verificationState: 'verified',
     verification: sourceVerification(source.observedContentHash || source.contentHash),
   });
-  repository.appendEvidence(evidenceEntry({ sourceContentHash: source.observedContentHash || source.contentHash }));
+  repository.appendVerifiedEvidence(evidenceEntry({ sourceContentHash: source.observedContentHash || source.contentHash }));
   for (const artifact of [
     ['search-protocol.md', 'Search Protocol'],
     ['evidence-matrix.md', 'Evidence Matrix'],
@@ -985,7 +985,7 @@ function balanceEvidence(repository) {
     verificationState: 'verified',
     verification: sourceVerification(),
   });
-  repository.appendEvidence(evidenceEntry({
+  repository.appendVerifiedEvidence(evidenceEntry({
     sourceId: 'source-2',
     claim: evidenceEntry().claim,
     quote: 'A conflicting result was observed.',
@@ -1745,7 +1745,7 @@ test('cancelling a pending external action clears it from recovery', (t) => {
 });
 
 function evidenceEntry(overrides = {}) {
-  const entry = {
+  return {
     sourceId: 'source-1',
     claim: 'The trial reports a reproducible improvement.',
     locator: 'line:12',
@@ -1753,18 +1753,6 @@ function evidenceEntry(overrides = {}) {
     confidence: 'high',
     relation: 'supports',
     ...overrides,
-  };
-  return {
-    ...entry,
-    metadata: {
-      ...(entry.metadata || {}),
-      deterministicVerification: {
-        locator: entry.locator,
-        quote: entry.quote,
-        claim: entry.claim,
-        contentHash: entry.sourceContentHash || 'a'.repeat(64),
-      },
-    },
   };
 }
 
@@ -1782,7 +1770,7 @@ test('evidence ledger persists append-only records and reports citation-ready st
     verificationState: 'verified',
     verification: sourceVerification(),
   });
-  const state = repository.appendEvidence(evidenceEntry());
+  const state = repository.appendVerifiedEvidence(evidenceEntry());
   assert.equal(state.evidence.length, 1);
   assert.equal(state.evidence[0].sourceId, 'source-1');
   assert.equal(state.evidence[0].sourceContentHash, 'a'.repeat(64));
@@ -1816,22 +1804,22 @@ test('evidence admission requires a current verified source and the exact conten
   });
 
   repository.registerSources({ sources: [sourceRecord()] });
-  assert.throws(() => repository.appendEvidence(evidenceEntry()), /verified|验证/);
+  assert.throws(() => repository.appendVerifiedEvidence(evidenceEntry()), /verified|验证/);
   repository.setSourceVerification({
     id: 'source-1',
     verificationState: 'verified',
     verification: sourceVerification(),
   });
   assert.throws(
-    () => repository.appendEvidence(evidenceEntry({ sourceContentHash: 'b'.repeat(64) })),
+    () => repository.appendVerifiedEvidence(evidenceEntry({ sourceContentHash: 'b'.repeat(64) })),
     /hash|内容/,
   );
   repository.refreshSourceIntegrity({ id: 'source-1', contentHash: 'b'.repeat(64) });
   assert.throws(
-    () => repository.appendEvidence(evidenceEntry({ sourceContentHash: 'b'.repeat(64) })),
+    () => repository.appendVerifiedEvidence(evidenceEntry({ sourceContentHash: 'b'.repeat(64) })),
     /current|当前/,
   );
-  assert.throws(() => repository.appendEvidence(evidenceEntry({ sourceId: 'missing-source' })), /Source/);
+  assert.throws(() => repository.appendVerifiedEvidence(evidenceEntry({ sourceId: 'missing-source' })), /Source/);
 });
 
 test('source changes invalidate citation-ready evidence and reopen Evidence Freeze', (t) => {
@@ -1848,7 +1836,7 @@ test('source changes invalidate citation-ready evidence and reopen Evidence Free
     verificationState: 'verified',
     verification: sourceVerification(),
   });
-  repository.appendEvidence(evidenceEntry());
+  repository.appendVerifiedEvidence(evidenceEntry());
   for (const [artifactKey, title] of [
     ['search-protocol.md', 'Search Protocol'],
     ['evidence-matrix.md', 'Evidence Matrix'],
@@ -1886,9 +1874,9 @@ test('evidence corrections and retractions append records without rewriting hist
     verificationState: 'verified',
     verification: sourceVerification(),
   });
-  let state = repository.appendEvidence(evidenceEntry());
+  let state = repository.appendVerifiedEvidence(evidenceEntry());
   const original = state.evidence[0];
-  state = repository.appendEvidence(evidenceEntry({
+  state = repository.appendVerifiedEvidence(evidenceEntry({
     claim: 'The trial reports a narrower reproducible improvement.',
     locator: 'line:13',
     quote: 'A narrower reproducible improvement was observed.',
@@ -1908,6 +1896,51 @@ test('evidence corrections and retractions append records without rewriting hist
   assert.equal(state.evidenceSummary.superseded, 1);
   assert.equal(state.evidenceSummary.retracted, 1);
   assert.equal(state.evidenceSummary.retraction, 1);
+});
+
+test('stale evidence can be superseded after Source refresh and re-verification', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  let state = repository.appendVerifiedEvidence(evidenceEntry());
+  const original = state.evidence[0];
+
+  repository.refreshSourceIntegrity({ id: 'source-1', contentHash: 'b'.repeat(64) });
+  const checkpoint = repository.beginCheckpoint({
+    type: 'source-revision-accepted',
+    rationale: 'Review the changed Source before re-verification.',
+    metadata: { sourceId: 'source-1', observedContentHash: 'b'.repeat(64) },
+  });
+  repository.resolveSourceCheckpoint({
+    id: checkpoint.id,
+    decision: 'approved',
+    rationale: 'The new Source version is the intended one.',
+  });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification('b'.repeat(64)),
+  });
+
+  state = repository.appendVerifiedEvidence(evidenceEntry({
+    sourceContentHash: 'b'.repeat(64),
+    supersedesId: original.id,
+    metadata: { reverifiedAt: '2026-11-24T00:00:00.000Z' },
+  }));
+  const reverified = state.evidence.find((record) => record.supersedesId === original.id);
+  assert.equal(reverified.verificationState, 'verified');
+  assert.equal(state.evidenceSummary.superseded, 1);
+  assert.equal(state.evidenceSummary.verified, 1);
 });
 
 test('run evidence import is idempotent and resolves registered source references', (t) => {
@@ -1994,6 +2027,34 @@ test('run evidence cannot self-promote to verified without deterministic proof',
   assert.equal(result.state.evidenceSummary.unverified, 1);
 });
 
+test('run evidence import promotes only indexes verified by the main process', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  const result = repository.importRunEvidence({
+    runId: 'run-verification-boundary',
+    verifiedEntryIndexes: [0],
+    entries: [
+      evidenceEntry({ claim: 'A deterministically verified claim.', source: 'doi:10.1000/trial', sourceContentHash: 'a'.repeat(64) }),
+      evidenceEntry({ claim: 'An unverified claim.', source: 'doi:10.1000/trial', quote: 'An unverified claim.', sourceContentHash: 'a'.repeat(64) }),
+    ],
+  });
+
+  assert.deepEqual(result.state.evidence.map((record) => record.verificationState), ['verified', 'unverified']);
+  assert.equal(result.state.evidenceSummary.verified, 1);
+  assert.equal(result.state.evidenceSummary.unverified, 1);
+});
+
 test('direct evidence append also requires deterministic proof for verified status', (t) => {
   const { directory, databasePath } = temporaryDatabase();
   const repository = openTestRepository(databasePath);
@@ -2011,7 +2072,14 @@ test('direct evidence append also requires deterministic proof for verified stat
   const state = repository.appendEvidence({
     ...evidenceEntry(),
     verificationState: 'verified',
-    metadata: {},
+    metadata: {
+      deterministicVerification: {
+        locator: evidenceEntry().locator,
+        quote: evidenceEntry().quote,
+        claim: evidenceEntry().claim,
+        contentHash: 'a'.repeat(64),
+      },
+    },
   });
 
   assert.equal(state.evidence[0].verificationState, 'unverified');
@@ -2096,7 +2164,7 @@ test('claims can link the same Evidence Record with distinct relations', (t) => 
     verificationState: 'verified',
     verification: sourceVerification(),
   });
-  const evidenceState = repository.appendEvidence(evidenceEntry());
+  const evidenceState = repository.appendVerifiedEvidence(evidenceEntry());
   const evidenceId = evidenceState.evidence[0].id;
   repository.recordClaim({ id: 'claim-1', text: 'The treatment improves the outcome.' });
   repository.recordClaim({ id: 'claim-2', text: 'The effect is not clinically meaningful.' });
@@ -2145,7 +2213,7 @@ test('claim and artifact identities are scoped to the Research Project', (t) => 
       verificationState: 'verified',
       verification: sourceVerification(),
     });
-    return repository.appendEvidence(evidenceEntry({ sourceId }));
+    return repository.appendVerifiedEvidence(evidenceEntry({ sourceId }));
   }
 
   const first = appendSameClaim(firstProjectId, 'source-1');
@@ -2189,7 +2257,7 @@ test('Evidence stage requires a search protocol and Evidence Matrix artifact', (
     verificationState: 'verified',
     verification: sourceVerification(),
   });
-  repository.appendEvidence(evidenceEntry());
+  repository.appendVerifiedEvidence(evidenceEntry());
   assert.throws(
     () => repository.completeResearchStage('evidence'),
     /Evidence Matrix|Artifact/,
@@ -2273,7 +2341,7 @@ test('evidence corrections and retractions do not revoke Evidence Freeze', (t) =
   freezeEvidence(repository);
   repository.completeResearchStage('evidence');
   const original = repository.loadState().evidence[0];
-  let state = repository.appendEvidence(evidenceEntry({
+  let state = repository.appendVerifiedEvidence(evidenceEntry({
     claim: 'The corrected claim remains reproducible.',
     locator: 'line:14',
     quote: 'The corrected claim remains reproducible.',
@@ -2313,7 +2381,7 @@ test('Release Audit blocks one-sided claims until evidence is balanced', (t) => 
     verificationState: 'verified',
     verification: sourceVerification(),
   });
-  const refuting = repository.appendEvidence(evidenceEntry({
+  const refuting = repository.appendVerifiedEvidence(evidenceEntry({
     sourceId: 'source-2',
     claim: evidenceEntry().claim,
     quote: 'A conflicting result was observed.',

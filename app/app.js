@@ -1113,9 +1113,10 @@ function renderEvidenceLedger() {
 
 async function applyEvidenceMutation(operation, successMessage) {
   try {
-    applyProductState(await operation());
+    const nextState = await operation();
+    applyProductState(nextState);
     renderAll();
-    showToast(successMessage);
+    showToast(typeof successMessage === 'function' ? successMessage(nextState) : successMessage);
     return true;
   } catch (error) {
     showToast(error.message || 'Evidence Ledger 更新失败。', 5000);
@@ -2262,7 +2263,11 @@ function bindEvents() {
     if (reverifyButton) {
       await applyEvidenceMutation(
         () => bridge.evidenceReverify({ id: reverifyButton.dataset.reverifyEvidence }),
-        'Evidence Record 已重新核验并追加新版本。',
+        (nextState) => {
+          const replacement = nextState.evidence.find((record) => record.supersedesId === reverifyButton.dataset.reverifyEvidence);
+          if (replacement?.verificationState === 'verified') return 'Evidence Record 已重新核验并追加可引用版本。';
+          return `重新核验未通过：${replacement?.metadata?.verificationError || '已追加未核验版本。'}`;
+        },
       );
       return;
     }

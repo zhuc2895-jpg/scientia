@@ -1423,24 +1423,6 @@ export function openProductRepository({ databasePath }) {
     return String(source.observedContentHash || source.contentHash).trim().toLowerCase();
   }
 
-  function deterministicVerificationMatches(entry, contentHash) {
-    const verification = entry?.metadata?.deterministicVerification;
-    if (!verification || typeof verification !== 'object' || Array.isArray(verification)) return false;
-    const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
-    return String(verification.contentHash || '').trim().toLowerCase() === contentHash
-      && normalize(verification.locator) === normalize(entry.locator)
-      && normalize(verification.quote) === normalize(entry.quote)
-      && normalize(verification.claim) === normalize(entry.claim);
-  }
-
-  function importedEvidenceVerificationState(entry, contentHash) {
-    const requested = ['verified', 'partial', 'unverified'].includes(entry.verificationState)
-      ? entry.verificationState
-      : 'unverified';
-    if (requested === 'partial' || requested === 'unverified') return requested;
-    return deterministicVerificationMatches(entry, contentHash) ? 'verified' : 'unverified';
-  }
-
   function evidenceRecordForProject(projectId, id) {
     if (typeof id !== 'string' || !id.trim()) return null;
     const row = selectEvidenceById.get(id.trim(), projectId);
@@ -1482,7 +1464,7 @@ export function openProductRepository({ databasePath }) {
     });
   }
 
-  function appendEvidenceInternal(project, value = {}) {
+  function appendEvidenceInternal(project, value = {}, { verified = false } = {}) {
     const existing = selectEvidence.all(project.id).map(deserializeEvidence);
     const supersedesId = typeof value.supersedesId === 'string' && value.supersedesId.trim()
       ? value.supersedesId.trim()
@@ -1515,11 +1497,9 @@ export function openProductRepository({ databasePath }) {
     const sourceTitle = target?.sourceTitle || source.title;
     const verificationState = value.verificationState === 'partial'
       ? 'partial'
-      : value.verificationState === 'unverified'
-        ? 'unverified'
-        : deterministicVerificationMatches(value, contentHash)
-          ? 'verified'
-          : 'unverified';
+      : verified && value.verificationState === 'verified'
+        ? 'verified'
+        : 'unverified';
     const metadata = value.metadata && typeof value.metadata === 'object' && !Array.isArray(value.metadata)
       ? value.metadata
       : {};
@@ -1558,6 +1538,20 @@ export function openProductRepository({ databasePath }) {
     database.exec('BEGIN IMMEDIATE');
     try {
       appendEvidenceInternal(project, value);
+      database.exec('COMMIT');
+    } catch (error) {
+      database.exec('ROLLBACK');
+      throw error;
+    }
+    return loadState();
+  }
+
+  function appendVerifiedEvidence(value = {}) {
+    assertOpen();
+    const project = assertActiveProject();
+    database.exec('BEGIN IMMEDIATE');
+    try {
+      appendEvidenceInternal(project, { ...value, verificationState: 'verified' }, { verified: true });
       database.exec('COMMIT');
     } catch (error) {
       database.exec('ROLLBACK');
@@ -1654,13 +1648,17 @@ export function openProductRepository({ databasePath }) {
     return loadState();
   }
 
-  function importRunEvidence({ runId, entries } = {}) {
+  function importRunEvidence({ runId, entries, verifiedEntryIndexes = [] } = {}) {
     assertOpen();
     const project = assertActiveProject();
     const normalizedRunId = typeof runId === 'string' ? runId.trim() : '';
     if (!normalizedRunId || normalizedRunId.length > 200) throw new Error('Evidence Run ID 无效。');
     if (!Array.isArray(entries)) throw new Error('Evidence Ledger 条目格式无效。');
     if (entries.length > 10000) throw new Error('单次最多导入 10000 条 Evidence Record。');
+    if (!Array.isArray(verifiedEntryIndexes) || verifiedEntryIndexes.some((index) => !Number.isInteger(index) || index < 0 || index >= entries.length)) {
+      throw new Error('Verified Evidence 索引无效。');
+    }
+    const trustedVerifiedIndexes = new Set(verifiedEntryIndexes);
     const sources = selectSources.all(project.id).map(deserializeSource);
     let imported = 0;
     let skipped = 0;
@@ -1684,20 +1682,19 @@ export function openProductRepository({ databasePath }) {
           const source = sourceMatches[0];
           const contentHash = typeof entry.sourceContentHash === 'string' ? entry.sourceContentHash.trim() : '';
           assertEvidenceSource(source, contentHash);
-          const verificationState = importedEvidenceVerificationState(entry, contentHash);
           appendEvidenceInternal(project, {
             ...entry,
             sourceId: source.id,
             sourceReference: reference,
             sourceContentHash: contentHash,
-            verificationState,
+            verificationState: trustedVerifiedIndexes.has(index) ? 'verified' : (entry.verificationState === 'partial' ? 'partial' : 'unverified'),
             runId: normalizedRunId,
             runEntryIndex: index,
             metadata: {
               importedFromRun: normalizedRunId,
               importedAt: timestamp,
             },
-          });
+          }, { verified: trustedVerifiedIndexes.has(index) });
           imported += 1;
         } catch (error) {
           rejected.push({ index, message: error.message || 'Evidence Record 无效。' });
@@ -2147,6 +2144,7 @@ export function openProductRepository({ databasePath }) {
     setSourceVerification,
     refreshSourceIntegrity,
     appendEvidence,
+    appendVerifiedEvidence,
     retractEvidence: retractEvidenceRecord,
     importRunEvidence,
     recordClaim,

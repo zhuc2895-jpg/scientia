@@ -903,6 +903,10 @@ async function runAgent(payload, sender) {
   return runtimeManager.run(enrichedPayload, sender, researchWorkspace);
 }
 
+function activeProjectChanged(projectId) {
+  return !projectId || productRepository.loadState().activeProjectId !== projectId;
+}
+
 async function importCompletedRunEvidence(message) {
   const projectId = productRepository.loadState().activeProjectId;
   const workspace = productRepository.getActiveResearchWorkspacePath();
@@ -917,7 +921,13 @@ async function importCompletedRunEvidence(message) {
     sources: productRepository.loadState().sources,
     entries: evidence.entries,
   });
-  const result = productRepository.importRunEvidence({ runId: message.runId, entries });
+  if (activeProjectChanged(projectId)) {
+    throw new Error('Research Project 在 Evidence 核验期间发生了变化，请重试。');
+  }
+  const verifiedEntryIndexes = entries
+    .map((entry, index) => entry.verificationState === 'verified' ? index : null)
+    .filter((index) => index !== null);
+  const result = productRepository.importRunEvidence({ runId: message.runId, entries, verifiedEntryIndexes });
   return {
     evidenceImport: {
       imported: result.imported,
@@ -929,7 +939,7 @@ async function importCompletedRunEvidence(message) {
 }
 
 async function appendProjectEvidence(payload = {}) {
-  const state = productRepository.loadState();
+  const projectId = productRepository.loadState().activeProjectId;
   const workspace = productRepository.getActiveResearchWorkspacePath();
   if (!workspace) throw new Error('当前 Research Project 尚未绑定 Research Workspace。');
   const source = productRepository.getSource(payload.sourceId);
@@ -943,10 +953,16 @@ async function appendProjectEvidence(payload = {}) {
       sourceContentHash: source.observedContentHash || source.contentHash,
     }],
   });
-  return productRepository.appendEvidence(entry);
+  if (activeProjectChanged(projectId)) {
+    throw new Error('Research Project 在 Evidence 核验期间发生了变化，请重试。');
+  }
+  return entry.verificationState === 'verified'
+    ? productRepository.appendVerifiedEvidence(entry)
+    : productRepository.appendEvidence(entry);
 }
 
 async function reverifyProjectEvidence({ id } = {}) {
+  const projectId = productRepository.loadState().activeProjectId;
   const record = productRepository.getEvidence(id);
   if (!record) throw new Error('要重新核验的 Evidence Record 不存在。');
   const source = productRepository.getSource(record.sourceId);
@@ -975,7 +991,12 @@ async function reverifyProjectEvidence({ id } = {}) {
       },
     }],
   });
-  return productRepository.appendEvidence(entry);
+  if (activeProjectChanged(projectId)) {
+    throw new Error('Research Project 在 Evidence 核验期间发生了变化，请重试。');
+  }
+  return entry.verificationState === 'verified'
+    ? productRepository.appendVerifiedEvidence(entry)
+    : productRepository.appendEvidence(entry);
 }
 
 async function importCompletedRunArtifacts(message) {
