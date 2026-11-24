@@ -1985,10 +1985,10 @@ function settingsStatusMarkup() {
   if (!config.harnessInstalled) {
     return `<span class="status-dot error"></span><span>${escapeHTML(config.harnessError || 'DeepSeek Harness SDK 未安装。')}</span>`;
   }
-  if (!config.apiKeyPresent) {
+  if (requiresModelApiKey(config) && !config.apiKeyPresent) {
     return '<span class="status-dot"></span><span>Harness SDK 已就绪，等待 API Key。</span>';
   }
-  return '<span class="status-dot online"></span><span>DeepSeek Harness 已就绪，可运行单 Agent Research Run。</span>';
+  return '<span class="status-dot online"></span><span>Harness SDK 已就绪，可运行单 Agent Research Run。</span>';
 }
 
 function populateSettings() {
@@ -2066,7 +2066,7 @@ async function captureApiKey() {
     state.config = await bridge.setApiKey();
     populateSettings();
     renderAll();
-    showToast('DeepSeek API Key 已由主进程安全保存。');
+    showToast('Model Provider API Key 已由主进程安全保存。');
   } catch (error) {
     showToast(error.message || '无法保存 API Key。');
   } finally {
@@ -2080,7 +2080,7 @@ async function clearApiKey() {
     state.config = await bridge.clearApiKey();
     populateSettings();
     renderAll();
-    showToast('DeepSeek API Key 已移除。');
+    showToast('Model Provider API Key 已移除。');
   } catch (error) {
     showToast(error.message || '无法移除 API Key。');
   } finally {
