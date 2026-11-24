@@ -89,7 +89,7 @@ test('research run lifecycle and manifest metadata survive repository restart', 
   assert.equal(run.projectContext.stageKey, 'evidence');
 });
 
-test('repository restart recovery marks unfinished runs interrupted rather than failed', (t) => {
+test('repository restart recovery interrupts executing runs but preserves Checkpoint waits', (t) => {
   const { directory, databasePath } = temporaryDatabase();
   const repository = openRepository(databasePath);
   t.after(() => {
@@ -98,18 +98,31 @@ test('repository restart recovery marks unfinished runs interrupted rather than 
   });
 
   createRun(repository, { runId: 'queued-run' });
-  repository.recoverUnfinishedResearchRuns({ recoveredAt: '2026-11-17T00:30:00.000Z' });
+  repository.recoverResearchRunsAfterRestart({ recoveredAt: '2026-11-17T00:30:00.000Z' });
+  repository.resolvePendingResearchRun({
+    runId: 'queued-run',
+    resolution: 'cancelled',
+    resolvedAt: '2026-11-17T00:31:00.000Z',
+  });
   createRun(repository, { runId: 'running-run' });
   repository.transitionResearchRun({ runId: 'running-run', status: 'running', at: '2026-11-17T00:01:00.000Z' });
-  repository.recoverUnfinishedResearchRuns({ recoveredAt: '2026-11-17T00:40:00.000Z' });
+  repository.recoverResearchRunsAfterRestart({ recoveredAt: '2026-11-17T00:40:00.000Z' });
+  repository.resolvePendingResearchRun({
+    runId: 'running-run',
+    resolution: 'cancelled',
+    resolvedAt: '2026-11-17T00:41:00.000Z',
+  });
   createRun(repository, { runId: 'checkpoint-run' });
   repository.transitionResearchRun({ runId: 'checkpoint-run', status: 'running', at: '2026-11-17T00:01:00.000Z' });
   repository.transitionResearchRun({ runId: 'checkpoint-run', status: 'waiting-checkpoint', at: '2026-11-17T00:02:00.000Z' });
 
-  const recovered = repository.recoverUnfinishedResearchRuns({ recoveredAt: '2026-11-17T01:00:00.000Z' });
+  const recovered = repository.recoverResearchRunsAfterRestart({ recoveredAt: '2026-11-17T01:00:00.000Z' });
 
-  assert.deepEqual(recovered.map((run) => run.status), ['interrupted']);
-  assert.equal(repository.listResearchRuns().every((run) => run.status === 'interrupted'), true);
+  assert.deepEqual(recovered, []);
+  const checkpoint = repository.getResearchRun('checkpoint-run');
+  assert.equal(checkpoint.status, 'waiting-checkpoint');
+  assert.equal(repository.getResearchRun('queued-run').status, 'cancelled');
+  assert.equal(repository.getResearchRun('running-run').status, 'cancelled');
 });
 
 test('a Project cannot start a second unfinished Research Run', (t) => {
@@ -127,6 +140,32 @@ test('a Project cannot start a second unfinished Research Run', (t) => {
   );
 });
 
+test('an interrupted Research Run still blocks unrelated runs in the Project', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  createRun(repository, { runId: 'interrupted-run' });
+  repository.transitionResearchRun({ runId: 'interrupted-run', status: 'running' });
+  repository.transitionResearchRun({ runId: 'interrupted-run', status: 'interrupted' });
+  repository.createConversation({
+    id: 'conversation-2',
+    title: 'Another Conversation',
+    createdAt: '2026-11-17T00:00:00.000Z',
+    updatedAt: '2026-11-17T00:00:00.000Z',
+    messages: [],
+    activities: [],
+  });
+
+  assert.throws(
+    () => createRun(repository, { runId: 'second-run', conversationId: 'conversation-2' }),
+    /已有未完成的 Research Run/,
+  );
+});
+
 test('continuing or cancelling an interrupted run records its resolution', (t) => {
   const { directory, databasePath } = temporaryDatabase();
   const repository = openRepository(databasePath);
@@ -136,15 +175,15 @@ test('continuing or cancelling an interrupted run records its resolution', (t) =
   });
 
   createRun(repository, { runId: 'continued-run' });
-  repository.recoverUnfinishedResearchRuns({ recoveredAt: '2026-11-17T01:00:00.000Z' });
+  repository.recoverResearchRunsAfterRestart({ recoveredAt: '2026-11-17T01:00:00.000Z' });
 
   const continued = createRun(repository, {
     runId: 'next-run',
     continuationOfRunId: 'continued-run',
     createdAt: '2026-11-17T01:01:00.000Z',
   });
-  repository.recoverUnfinishedResearchRuns({ recoveredAt: '2026-11-17T01:02:00.000Z' });
-  const cancelled = repository.resolveInterruptedResearchRun({
+  repository.recoverResearchRunsAfterRestart({ recoveredAt: '2026-11-17T01:02:00.000Z' });
+  const cancelled = repository.resolvePendingResearchRun({
     runId: 'next-run',
     resolution: 'cancelled',
     resolvedAt: '2026-11-17T01:02:00.000Z',
@@ -161,10 +200,41 @@ test('continuing or cancelling an interrupted run records its resolution', (t) =
   createRun(repository, { runId: 'waiting-run' });
   repository.transitionResearchRun({ runId: 'waiting-run', status: 'running', at: '2026-11-17T01:03:00.000Z' });
   repository.transitionResearchRun({ runId: 'waiting-run', status: 'waiting-checkpoint', at: '2026-11-17T01:04:00.000Z' });
-  const waitingTerminated = repository.resolveInterruptedResearchRun({
+  const waitingTerminated = repository.resolvePendingResearchRun({
     runId: 'waiting-run',
     resolution: 'cancelled',
     resolvedAt: '2026-11-17T01:05:00.000Z',
   });
   assert.equal(waitingTerminated.status, 'cancelled');
+});
+
+test('a waiting Checkpoint can be continued with a recorded decision', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  createRun(repository, { runId: 'checkpoint-run' });
+  repository.transitionResearchRun({ runId: 'checkpoint-run', status: 'running' });
+  repository.transitionResearchRun({
+    runId: 'checkpoint-run',
+    status: 'waiting-checkpoint',
+    checkpoint: { id: 'checkpoint-1', type: 'user-requested' },
+  });
+
+  const continued = createRun(repository, {
+    runId: 'after-checkpoint',
+    continuationOfRunId: 'checkpoint-run',
+    createdAt: '2026-11-17T02:00:00.000Z',
+  });
+  const prior = repository.getResearchRun('checkpoint-run');
+
+  assert.equal(continued.continuationOfRunId, 'checkpoint-run');
+  assert.equal(prior.status, 'waiting-checkpoint');
+  assert.equal(prior.resolution, 'continued');
+  assert.equal(prior.continuedByRunId, 'after-checkpoint');
+  assert.equal(prior.checkpoint.decision, 'continued');
+  assert.match(prior.checkpoint.rationale, /user/i);
 });

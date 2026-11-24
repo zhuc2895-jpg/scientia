@@ -238,7 +238,31 @@ test('continuation brief carries manifest context without asking to replay side 
   assert.match(prompt, /\[completed\] write · file_write · call-1/);
 });
 
-test('continuation replay guard blocks uncertain side-effect tools at the tool boundary', () => {
+test('Checkpoint continuation brief records the user decision', () => {
+  const conversation = {
+    id: 'conversation-checkpoint-prompt',
+    messages: [{ id: 'assistant-checkpoint-prompt', role: 'assistant', status: 'waiting-checkpoint', runId: 'run-checkpoint-prompt' }],
+    activeRun: {
+      runId: 'run-checkpoint-prompt',
+      assistantId: 'assistant-checkpoint-prompt',
+      status: 'waiting-checkpoint',
+      manifestPath: '.science/runs/conversation-checkpoint-prompt/run-checkpoint-prompt/manifest.json',
+      checkpoint: { id: 'checkpoint-prompt', type: 'user-requested' },
+      manifest: {
+        status: 'waiting-checkpoint',
+        checkpoint: { id: 'checkpoint-prompt', type: 'user-requested' },
+        lastStep: 'Awaiting user decision',
+      },
+    },
+  };
+
+  const prompt = buildRunContinuationPrompt(conversation, 'assistant-checkpoint-prompt');
+
+  assert.match(prompt, /Checkpoint checkpoint-prompt/);
+  assert.match(prompt, /continued by the user/);
+});
+
+test('continuation replay guard carries side-effect receipts for deterministic call matching', () => {
   const guard = buildRunReplayGuard({
     activeRun: {
       manifest: {
@@ -252,8 +276,7 @@ test('continuation replay guard blocks uncertain side-effect tools at the tool b
   });
 
   assert.deepEqual(guard, {
-    failClosed: true,
-    blockedTools: ['*'],
+    ledgerStatus: 'uncertain',
     receipts: [
       { kind: 'write', toolName: 'file_write', callId: 'call-1', status: 'started' },
       { kind: 'external', toolName: 'web_fetch', callId: 'call-2', status: 'unknown' },
@@ -262,20 +285,19 @@ test('continuation replay guard blocks uncertain side-effect tools at the tool b
   });
 });
 
-test('continuation without a manifest fails closed for side-effect approvals', () => {
+test('continuation without a manifest marks the side-effect ledger unknown', () => {
   const guard = buildRunReplayGuard({
     activeRun: { manifestError: 'manifest unavailable' },
   });
 
-  assert.equal(guard.failClosed, true);
-  assert.deepEqual(guard.blockedTools, ['*']);
+  assert.deepEqual(guard, { ledgerStatus: 'unknown', receipts: [] });
 });
 
-test('only a completed empty side-effect ledger permits unrestricted continuation', () => {
+test('continuation preserves whether the prior side-effect ledger was complete', () => {
   const legacy = buildRunReplayGuard({
     activeRun: { manifest: { status: 'interrupted', sideEffects: [] } },
   });
-  assert.equal(legacy.failClosed, true);
+  assert.equal(legacy.ledgerStatus, 'unknown');
 
   const complete = buildRunReplayGuard({
     activeRun: {
@@ -287,8 +309,7 @@ test('only a completed empty side-effect ledger permits unrestricted continuatio
     },
   });
   assert.deepEqual(complete, {
-    failClosed: false,
-    blockedTools: [],
+    ledgerStatus: 'complete',
     receipts: [],
   });
 });
@@ -334,6 +355,15 @@ test('continuation requires either a manifest or a recorded manifest error', () 
   assert.equal(canContinueRecoveredRun({
     ...base,
     activeRun: { ...base.activeRun, manifest: { status: 'running' } },
+  }), true);
+  assert.equal(canContinueRecoveredRun({
+    ...base,
+    activeRun: {
+      ...base.activeRun,
+      status: 'waiting-checkpoint',
+      recoveryStatus: undefined,
+      manifest: { status: 'waiting-checkpoint' },
+    },
   }), true);
 });
 
@@ -406,7 +436,7 @@ test('an interrupted run without a manifest can still be explicitly continued wi
   assert.match(prompt, /Treat all prior side effects as unknown/);
 });
 
-test('restart recovery treats a waiting checkpoint as an interrupted unfinished run', () => {
+test('restart recovery preserves a waiting Checkpoint for the user decision', () => {
   const conversation = {
     id: 'conversation-waiting',
     title: 'Waiting checkpoint',
@@ -424,13 +454,43 @@ test('restart recovery treats a waiting checkpoint as an interrupted unfinished 
     activities: [],
   };
 
-  const recovered = recoverInterruptedRuns([conversation], {
+  const result = recoverInterruptedRuns([conversation], {
     recoveredAt: '2026-11-22T04:00:00.000Z',
-  }).conversations[0];
+  });
+  const recovered = result.conversations[0];
 
-  assert.equal(recovered.activeRun.status, 'interrupted');
-  assert.equal(recovered.activeRun.recoveryStatus, 'needs-review');
-  assert.equal(recovered.messages[0].status, 'needs-review');
+  assert.equal(recovered.activeRun.status, 'waiting-checkpoint');
+  assert.equal(recovered.messages[0].status, 'waiting-checkpoint');
+  assert.deepEqual(result.manifestReviewIds, ['conversation-waiting']);
+});
+
+test('a waiting Checkpoint manifest keeps the decision state after restart reconciliation', () => {
+  const conversation = {
+    id: 'conversation-waiting-manifest',
+    messages: [{ id: 'assistant-waiting-manifest', role: 'assistant', status: 'waiting-checkpoint', runId: 'run-waiting-manifest' }],
+    activeRun: {
+      runId: 'run-waiting-manifest',
+      assistantId: 'assistant-waiting-manifest',
+      status: 'waiting-checkpoint',
+      manifestPath: '.science/runs/conversation-waiting-manifest/run-waiting-manifest/manifest.json',
+    },
+    activities: [],
+  };
+
+  const reconciled = reconcileRunManifest(conversation, {
+    manifest: {
+      runId: 'run-waiting-manifest',
+      conversationId: 'conversation-waiting-manifest',
+      status: 'waiting-checkpoint',
+      checkpoint: { id: 'checkpoint-waiting', type: 'user-requested' },
+    },
+    manifestPath: conversation.activeRun.manifestPath,
+    reconciledAt: '2026-11-22T04:05:00.000Z',
+  });
+
+  assert.equal(reconciled.activeRun.status, 'waiting-checkpoint');
+  assert.equal(reconciled.activeRun.checkpoint.id, 'checkpoint-waiting');
+  assert.equal(reconciled.messages[0].status, 'waiting-checkpoint');
 });
 
 test('marking a live run interrupted preserves its identity and recovery controls', () => {

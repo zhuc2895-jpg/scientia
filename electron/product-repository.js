@@ -8,6 +8,7 @@ import {
   createResearchRunRecord,
   isRunAwaitingResolution,
   isUnfinishedResearchRun,
+  requiresRestartRecovery,
   transitionResearchRun as transitionResearchRunState,
 } from '../app/research-run.js';
 import {
@@ -1086,7 +1087,11 @@ export function openProductRepository({ databasePath }) {
     if (selectResearchRunById.get(value.runId)) throw new Error('Research Run ID 已存在。');
     const activeRun = selectResearchRunsByProject.all(project.id)
       .map(deserializeResearchRun)
-      .find((run) => isUnfinishedResearchRun(run.status));
+      .find((run) => (
+        isUnfinishedResearchRun(run.status)
+        && !run.resolution
+        && run.runId !== value.continuationOfRunId
+      ));
     if (activeRun) throw new Error('当前 Research Project 已有未完成的 Research Run。');
 
     const record = createResearchRunRecord({ ...value, projectId: project.id });
@@ -1096,9 +1101,21 @@ export function openProductRepository({ databasePath }) {
     if (!priorRow) throw new Error('无法继续不存在的 Research Run。');
     const prior = deserializeResearchRun(priorRow);
     if (prior.conversationId !== record.conversationId) throw new Error('只能继续同一 Conversation 中的 Research Run。');
-    if (prior.status !== 'interrupted') throw new Error('只有已中断的 Research Run 才能转入新的继续运行。');
+    if (!isRunAwaitingResolution(prior.status)) {
+      throw new Error('只有已中断或等待 Checkpoint 的 Research Run 才能转入新的继续运行。');
+    }
     const resolved = {
       ...prior,
+      ...(prior.status === 'waiting-checkpoint' && prior.checkpoint
+        ? {
+            checkpoint: {
+              ...prior.checkpoint,
+              decision: 'continued',
+              rationale: 'User chose to continue the Research Run from its durable Checkpoint.',
+              decidedAt: record.createdAt,
+            },
+          }
+        : {}),
       resolution: 'continued',
       continuedByRunId: record.runId,
       resolvedAt: record.createdAt,
@@ -1143,13 +1160,13 @@ export function openProductRepository({ databasePath }) {
     return row ? deserializeResearchRun(row) : null;
   }
 
-  function recoverUnfinishedResearchRuns({ recoveredAt = new Date().toISOString() } = {}) {
+  function recoverResearchRunsAfterRestart({ recoveredAt = new Date().toISOString() } = {}) {
     assertOpen();
     const project = assertActiveProject();
     const recovered = [];
     for (const row of selectResearchRunsByProject.all(project.id)) {
       const run = deserializeResearchRun(row);
-      if (!isUnfinishedResearchRun(run.status)) continue;
+      if (!requiresRestartRecovery(run.status)) continue;
       recovered.push(persistResearchRunRecord(
         transitionResearchRunState(run, 'interrupted', {
           at: recoveredAt,
@@ -1161,7 +1178,7 @@ export function openProductRepository({ databasePath }) {
     return recovered;
   }
 
-  function resolveInterruptedResearchRun({
+  function resolvePendingResearchRun({
     runId,
     resolution,
     continuedByRunId = null,
@@ -1176,10 +1193,19 @@ export function openProductRepository({ databasePath }) {
       throw new Error('只能终止已中断或等待 Checkpoint 的 Research Run。');
     }
     if (resolution === 'continued') {
-      if (run.status !== 'interrupted') throw new Error('只有已中断的 Research Run 才能继续。');
+      if (!isRunAwaitingResolution(run.status)) throw new Error('只有待处理的 Research Run 才能继续。');
       if (typeof continuedByRunId !== 'string' || !continuedByRunId) throw new Error('继续运行 ID 无效。');
+      const checkpoint = run.status === 'waiting-checkpoint' && run.checkpoint
+        ? {
+            ...run.checkpoint,
+            decision: 'continued',
+            rationale: 'User chose to continue the Research Run from its durable Checkpoint.',
+            decidedAt: resolvedAt,
+          }
+        : run.checkpoint;
       return persistResearchRunRecord({
         ...run,
+        checkpoint,
         resolution: 'continued',
         continuedByRunId,
         resolvedAt,
@@ -1666,8 +1692,8 @@ export function openProductRepository({ databasePath }) {
     transitionResearchRun: transitionResearchRunRecord,
     listResearchRuns,
     getResearchRun,
-    recoverUnfinishedResearchRuns,
-    resolveInterruptedResearchRun,
+    recoverResearchRunsAfterRestart,
+    resolvePendingResearchRun,
     migrateLegacyState,
     setActiveConversation,
     close,

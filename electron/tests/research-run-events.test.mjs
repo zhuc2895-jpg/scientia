@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
+import { applyRuntimeLifecycleEvent } from '../../app/conversation-state.js';
+import { openProductRepository } from '../product-repository.js';
 import { persistResearchRunRuntimeEvent } from '../research-run-events.js';
 
 function fakeRepository() {
@@ -85,4 +90,43 @@ test('runtime events persist lifecycle and audit metadata through one seam', asy
     runId: 'run-1',
     error: 'timed out',
   });
+});
+
+test('bridge lifecycle events persist and render with one transition contract', async (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-events-'));
+  const repository = openProductRepository({ databasePath: path.join(directory, 'product.sqlite3') });
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  repository.bindPendingBootstrapResearchProject({ workspacePath: 'C:/Research/Events' });
+  let conversation = {
+    id: 'conversation-events',
+    title: 'Lifecycle events',
+    messages: [{ id: 'assistant-events', role: 'assistant', status: 'running', runId: 'run-events' }],
+    activeRun: { runId: 'run-events', assistantId: 'assistant-events', status: 'queued' },
+    activities: [],
+    createdAt: '2026-11-17T00:00:00.000Z',
+    updatedAt: '2026-11-17T00:00:00.000Z',
+  };
+  repository.createConversation(conversation);
+  repository.createResearchRun({ runId: 'run-events', conversationId: conversation.id });
+
+  const ready = { type: 'ready', runId: 'run-events', research: { manifestPath: '.science/runs/conversation-events/run-events/manifest.json' } };
+  await persistResearchRunRuntimeEvent({ event: ready, repository, failManifest: async () => {} });
+  conversation = applyRuntimeLifecycleEvent(conversation, ready, { at: '2026-11-17T00:01:00.000Z' });
+  assert.equal(repository.getResearchRun('run-events').status, 'running');
+  assert.equal(conversation.activeRun.status, 'running');
+
+  const checkpoint = {
+    type: 'checkpoint',
+    runId: 'run-events',
+    checkpoint: { id: 'checkpoint-events', type: 'user-requested' },
+  };
+  await persistResearchRunRuntimeEvent({ event: checkpoint, repository, failManifest: async () => {} });
+  conversation = applyRuntimeLifecycleEvent(conversation, checkpoint, { at: '2026-11-17T00:02:00.000Z' });
+  assert.equal(repository.getResearchRun('run-events').status, 'waiting-checkpoint');
+  assert.equal(conversation.activeRun.status, 'waiting-checkpoint');
+  assert.equal(conversation.messages[0].status, 'waiting-checkpoint');
+  assert.equal(conversation.activeRun.manifestPath, '.science/runs/conversation-events/run-events/manifest.json');
 });

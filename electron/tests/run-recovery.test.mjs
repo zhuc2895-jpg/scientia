@@ -153,3 +153,28 @@ test('a user-requested checkpoint is persisted without terminating the run', asy
   assert.deepEqual(result.manifest.budgetUse, { maxTokens: 49152, tokens: null, usageStatus: 'unknown' });
   assert.equal(result.manifest.sideEffectLedgerStatus, 'uncertain');
 });
+
+test('restart recovery preserves a waiting Checkpoint instead of interrupting it', async (t) => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-recovery-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const runDirectory = path.join(workspace, '.science', 'runs', 'conversation-1', 'run-1');
+  mkdirSync(runDirectory, { recursive: true });
+  writeFileSync(path.join(runDirectory, 'manifest.json'), JSON.stringify({
+    runId: 'run-1',
+    conversationId: 'conversation-1',
+    status: 'waiting-checkpoint',
+    checkpoint: { id: 'checkpoint-1', type: 'user-requested' },
+    checkpointedAt: '2026-11-17T01:20:00.000Z',
+  }), 'utf8');
+
+  const recovered = await recoverRunManifest({
+    workspace,
+    conversationId: 'conversation-1',
+    runId: 'run-1',
+    recoveredAt: '2026-11-17T02:00:00.000Z',
+  });
+
+  assert.equal(recovered.manifest.status, 'waiting-checkpoint');
+  assert.equal(recovered.manifest.checkpoint.id, 'checkpoint-1');
+  assert.equal(recovered.manifest.interruptedAt, undefined);
+});

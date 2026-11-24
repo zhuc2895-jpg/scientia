@@ -18,6 +18,7 @@ export const UNFINISHED_RESEARCH_RUN_STATUSES = Object.freeze([
   'queued',
   'running',
   'waiting-checkpoint',
+  'interrupted',
 ]);
 
 const TRANSITIONS = Object.freeze({
@@ -45,6 +46,10 @@ export function isTerminalResearchRun(status) {
 
 export function isUnfinishedResearchRun(status) {
   return UNFINISHED_RESEARCH_RUN_STATUSES.includes(status);
+}
+
+export function requiresRestartRecovery(status) {
+  return status === 'queued' || status === 'running';
 }
 
 export function isRunAwaitingResolution(status) {
@@ -224,7 +229,7 @@ export function transitionResearchRun(run, nextStatus, {
 }
 
 export function recoverInterruptedResearchRun(run, { recoveredAt = new Date().toISOString() } = {}) {
-  if (!isUnfinishedResearchRun(run?.status)) return run;
+  if (!requiresRestartRecovery(run?.status)) return run;
   return transitionResearchRun(run, 'interrupted', {
     at: recoveredAt,
     metadata: { recoveryReason: 'application-restart' },

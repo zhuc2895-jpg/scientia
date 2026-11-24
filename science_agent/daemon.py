@@ -1,10 +1,10 @@
 """Persistent local daemon for SCIENTIA.
 
-The desktop shell owns this daemon. The daemon owns turn lifecycle, cancellation,
-status, and recovery boundaries. Each research turn is executed by the one-shot
+The desktop shell owns this daemon. The daemon owns Research Run lifecycle, cancellation,
+status, and recovery boundaries. Each Research Run is executed by the one-shot
 bridge process, which delegates the actual model/tool loop to DeepSeek Harness.
 
-This mirrors ClawsGO's shell -> daemon -> turn-process separation while keeping
+This mirrors ClawsGO's shell -> daemon -> run-process separation while keeping
 exactly one Science Agent and DeepSeek Harness as the execution kernel.
 """
 
@@ -94,12 +94,12 @@ def monitor_worker(run_id: str, process: subprocess.Popen[str]) -> None:
         emit({
             "type": "error",
             "runId": run_id,
-            "message": f"Harness turn process exited unexpectedly (code {exit_code}).",
+            "message": f"Harness process exited unexpectedly (code {exit_code}).",
         })
     emit({"type": "status", "state": "idle", "activeRunId": None, "exitCode": exit_code})
 
 
-def start_turn(request: dict[str, Any]) -> None:
+def start_research_run(request: dict[str, Any]) -> None:
     global ACTIVE
 
     run_id = str(request.get("runId", ""))
@@ -112,7 +112,7 @@ def start_turn(request: dict[str, Any]) -> None:
             emit({
                 "type": "error",
                 "runId": run_id,
-                "message": "Science Agent is already running another research turn.",
+                "message": "Science Agent is already running another Research Run.",
             })
             return
         ACTIVE = {"runId": run_id, "startedAt": time.time(), "process": None}
@@ -121,7 +121,7 @@ def start_turn(request: dict[str, Any]) -> None:
         "type": "status",
         "state": "starting",
         "activeRunId": run_id,
-        "message": "Preparing the Harness turn process.",
+        "message": "Preparing the Harness process.",
     })
 
     env = dict(os.environ)
@@ -149,25 +149,24 @@ def start_turn(request: dict[str, Any]) -> None:
     except Exception as exc:
         with LOCK:
             ACTIVE = None
-        emit({"type": "error", "runId": run_id, "message": f"Failed to start Harness turn: {exc}"})
+        emit({"type": "error", "runId": run_id, "message": f"Failed to start the Research Run: {exc}"})
         emit({"type": "status", "state": "idle", "activeRunId": None})
         return
 
     assert process.stdin is not None
     process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
     process.stdin.flush()
-    process.stdin.close()
 
     emit({
         "type": "status",
         "state": "running",
         "activeRunId": run_id,
-        "message": "DeepSeek Harness is executing the research task.",
+        "message": "DeepSeek Harness is executing the Research Run.",
     })
     threading.Thread(target=monitor_worker, args=(run_id, process), daemon=True).start()
 
 
-def cancel_turn(run_id: str | None = None) -> None:
+def cancel_research_run(run_id: str | None = None) -> None:
     global ACTIVE
     with LOCK:
         active = ACTIVE
@@ -182,14 +181,14 @@ def cancel_turn(run_id: str | None = None) -> None:
     emit({
         "type": "cancelled",
         "runId": run_id or active.get("runId"),
-        "message": "Research turn cancelled by the user.",
+        "message": "Research Run cancelled by the user.",
     })
     if isinstance(process, subprocess.Popen):
         terminate_process_tree(process)
     emit({"type": "status", "state": "idle", "activeRunId": None})
 
 
-def checkpoint_turn(run_id: str | None = None, checkpoint: dict[str, Any] | None = None) -> None:
+def checkpoint_research_run(run_id: str | None = None, checkpoint: dict[str, Any] | None = None) -> None:
     global ACTIVE
     with LOCK:
         active = ACTIVE
@@ -217,21 +216,48 @@ def checkpoint_turn(run_id: str | None = None, checkpoint: dict[str, Any] | None
     emit({"type": "status", "state": "idle", "activeRunId": None})
 
 
+def approve_research_run(run_id: str, request_id: str, outcome: str) -> None:
+    with LOCK:
+        active = ACTIVE
+        if active is None or active.get("runId") != run_id:
+            emit({"type": "error", "runId": run_id, "message": "The Research Run is no longer active."})
+            return
+        process = active.get("process")
+    stdin = getattr(process, "stdin", None)
+    if stdin is None or getattr(stdin, "closed", False) is True:
+        emit({"type": "error", "runId": run_id, "message": "The Research Run cannot receive approval decisions."})
+        return
+    command = {
+        "type": "approval-response",
+        "runId": run_id,
+        "requestId": request_id,
+        "outcome": outcome,
+    }
+    stdin.write(json.dumps(command, ensure_ascii=False) + "\n")
+    stdin.flush()
+
+
 def handle(command: dict[str, Any]) -> bool:
     command_type = command.get("type")
     if command_type == "run":
         request = command.get("request")
         if isinstance(request, dict):
-            start_turn(request)
+            start_research_run(request)
         else:
             emit({"type": "error", "message": "run.request must be an object."})
     elif command_type == "cancel":
-        cancel_turn(command.get("runId"))
+        cancel_research_run(command.get("runId"))
     elif command_type == "checkpoint":
         checkpoint = command.get("checkpoint")
-        checkpoint_turn(
+        checkpoint_research_run(
             command.get("runId"),
             checkpoint if isinstance(checkpoint, dict) else None,
+        )
+    elif command_type == "approval-response":
+        approve_research_run(
+            str(command.get("runId") or ""),
+            str(command.get("requestId") or ""),
+            str(command.get("outcome") or "rejected"),
         )
     elif command_type == "status":
         with LOCK:
@@ -244,7 +270,7 @@ def handle(command: dict[str, Any]) -> bool:
     elif command_type == "ping":
         emit({"type": "pong", "time": time.time()})
     elif command_type == "shutdown":
-        cancel_turn(None)
+        cancel_research_run(None)
         STOPPING.set()
         return False
     else:

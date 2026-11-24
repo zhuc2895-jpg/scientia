@@ -65,8 +65,8 @@ test('failed, cancelled, and interrupted transitions are explicit', () => {
   assert.equal(transitionResearchRun(interrupted, 'cancelled').status, 'cancelled');
 });
 
-test('restart recovery marks every unfinished run interrupted without marking it failed', () => {
-  for (const status of ['queued', 'running', 'waiting-checkpoint']) {
+test('restart recovery interrupts executing runs without marking them failed', () => {
+  for (const status of ['queued', 'running']) {
     const recovered = recoverInterruptedResearchRun(
       { ...runRecord(), status },
       { recoveredAt: '2026-11-17T01:00:00.000Z' },
@@ -74,6 +74,16 @@ test('restart recovery marks every unfinished run interrupted without marking it
     assert.equal(recovered.status, 'interrupted');
     assert.equal(recovered.interruptedAt, '2026-11-17T01:00:00.000Z');
     assert.notEqual(recovered.status, 'failed');
+  }
+});
+
+test('restart recovery preserves Checkpoint waits and already interrupted runs', () => {
+  for (const status of ['waiting-checkpoint', 'interrupted']) {
+    const run = { ...runRecord(), status };
+    assert.equal(
+      recoverInterruptedResearchRun(run, { recoveredAt: '2026-11-17T01:00:00.000Z' }),
+      run,
+    );
   }
 });
 

@@ -129,8 +129,10 @@ export function createDaemonManager({
       return new Promise((resolve) => { readyWaiter = resolve; });
     }
 
+    const config = await readConfigFile();
+    const routing = resolveModelRouting(config);
     const apiKey = getApiKey();
-    if (!apiKey) {
+    if (!apiKey && routing.provider === 'deepseek-official') {
       setState({ state: 'unconfigured', activeRunId: null, pid: null });
       return false;
     }
@@ -146,22 +148,26 @@ export function createDaemonManager({
       return false;
     }
 
-    const config = await readConfigFile();
-    const routing = resolveModelRouting(config, 'auto');
     const systemPrompt = await fs.readFile(path.join(rootPath, 'science_agent', 'system_prompt.md'), 'utf8');
     systemPromptVersion = `sha256:${createHash('sha256').update(systemPrompt, 'utf8').digest('hex')}`;
     const env = {
       ...process.env,
       PYTHONUTF8: '1',
       PYTHONUNBUFFERED: '1',
-      DEEPSEEK_API_KEY: apiKey,
+      DEEPSEEK_API_KEY: apiKey || '',
+      MODEL_API_KEY: apiKey || '',
       DSH_PROVIDER: routing.provider,
       DSH_PROFILE: routing.profile,
       DSH_MODEL: routing.model,
       DSH_SYSTEM_PROMPT: systemPrompt,
     };
-    if (config.baseUrl) env.DEEPSEEK_BASE_URL = config.baseUrl;
-    else delete env.DEEPSEEK_BASE_URL;
+    if (config.baseUrl) {
+      env.DEEPSEEK_BASE_URL = config.baseUrl;
+      env.MODEL_BASE_URL = config.baseUrl;
+    } else {
+      delete env.DEEPSEEK_BASE_URL;
+      delete env.MODEL_BASE_URL;
+    }
 
     intentionalStop = false;
     ready = false;
@@ -321,6 +327,13 @@ export function createDaemonManager({
     return { checkpointed: true };
   }
 
+  async function approve(runId, requestId, outcome) {
+    if (!child?.stdin?.writable || !runId || !requestId) return { forwarded: false };
+    if (!['allowed-once', 'rejected', 'cancelled'].includes(outcome)) return { forwarded: false };
+    child.stdin.write(`${JSON.stringify({ type: 'approval-response', runId, requestId, outcome })}\n`);
+    return { forwarded: true };
+  }
+
   async function stop({ forRestart = false } = {}) {
     if (restartTimer) {
       clearTimeout(restartTimer);
@@ -359,5 +372,5 @@ export function createDaemonManager({
     return { ...state };
   }
 
-  return { start, run, cancel, checkpoint, stop, restart, getState };
+  return { start, run, cancel, checkpoint, approve, stop, restart, getState };
 }

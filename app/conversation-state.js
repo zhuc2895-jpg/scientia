@@ -3,6 +3,7 @@ import {
   isTerminalResearchRun,
   isUnfinishedResearchRun,
   recoverInterruptedResearchRun,
+  requiresRestartRecovery,
 } from './research-run.js';
 
 export function normalizeConversation(value, { now = new Date().toISOString() } = {}) {
@@ -49,19 +50,25 @@ export function recoverInterruptedRuns(conversations, { recoveredAt = new Date()
   const recoveredConversations = (Array.isArray(conversations) ? conversations : []).map((conversation) => {
     const recovered = normalizeConversation(conversation);
     const runningMessages = recovered.messages.filter((message) => message.status === 'running');
-    const activeRunIsRunning = isUnfinishedResearchRun(recovered.activeRun?.status)
+    const activeRunNeedsRecovery = requiresRestartRecovery(recovered.activeRun?.status)
       && recovered.activeRun?.recoveryStatus !== 'needs-review';
+    const activeRunAwaitingResolution = isRunAwaitingResolution(recovered.activeRun?.status);
     const runId = recovered.activeRun?.runId || runningMessages[0]?.runId;
-    if (runId && (runningMessages.length || activeRunIsRunning || recovered.activeRun?.recoveryStatus === 'needs-review')) {
+    if (runId && (
+      runningMessages.length
+      || activeRunNeedsRecovery
+      || activeRunAwaitingResolution
+      || recovered.activeRun?.recoveryStatus === 'needs-review'
+    )) {
       manifestReviewIds.push(recovered.id);
     }
-    if (!runningMessages.length && !activeRunIsRunning) return recovered;
+    if (!runningMessages.length && !activeRunNeedsRecovery) return recovered;
 
     conversationIds.push(recovered.id);
     const recoveredRun = recovered.activeRun || {};
     const firstMessage = runningMessages[0];
     recovered.messages = recovered.messages.map((message) => (
-      isUnfinishedResearchRun(message.status)
+      requiresRestartRecovery(message.status)
         ? { ...message, status: 'needs-review', statusText: '应用重启，运行已中断，需要复核后可继续' }
         : message
     ));
@@ -74,7 +81,7 @@ export function recoverInterruptedRuns(conversations, { recoveredAt = new Date()
       recoveryStatus: 'needs-review',
       recoveredAt,
     };
-    if (activeRunIsRunning || runningMessages.length) {
+    if (activeRunNeedsRecovery || runningMessages.length) {
       recoveredRunState = recoverInterruptedResearchRun(recoveredRunState, { recoveredAt });
       recoveredRunState.recoveryStatus = 'needs-review';
     }
@@ -132,6 +139,7 @@ export function markRunInterrupted(conversation, {
 export function markRunRunning(conversation, {
   startedAt = new Date().toISOString(),
   statusText = 'Research Run 正在运行',
+  manifestPath,
 } = {}) {
   const running = normalizeConversation(conversation);
   if (!running.activeRun) throw new Error('当前会话没有可运行的 Research Run。');
@@ -141,6 +149,7 @@ export function markRunRunning(conversation, {
     status: 'running',
     startedAt: running.activeRun.startedAt || startedAt,
     recoveryStatus: null,
+    ...(manifestPath !== undefined ? { manifestPath } : {}),
   };
   if (message) {
     message.status = 'running';
@@ -148,6 +157,35 @@ export function markRunRunning(conversation, {
   }
   running.updatedAt = startedAt;
   return running;
+}
+
+export function applyRuntimeLifecycleEvent(conversation, event, {
+  at = new Date().toISOString(),
+} = {}) {
+  if (!conversation || !event) return conversation;
+  if (event.type === 'ready') {
+    return markRunRunning(conversation, {
+      startedAt: at,
+      statusText: 'Harness 已连接，正在执行研究',
+      manifestPath: event.research?.manifestPath ?? conversation.activeRun?.manifestPath,
+    });
+  }
+  if (event.type === 'checkpoint') {
+    return markRunWaitingForCheckpoint(conversation, {
+      checkpoint: event.checkpoint || { id: `checkpoint-${event.runId}`, type: 'user-requested' },
+      manifestPath: event.run?.manifestPath || conversation.activeRun?.manifestPath || null,
+      usage: event.usage || null,
+      at,
+    });
+  }
+  if (event.type === 'interrupted') {
+    return markRunInterrupted(conversation, {
+      interruptedAt: at,
+      statusText: 'Research Run 已中断，需要复核后可继续',
+      manifestError: event.message || null,
+    });
+  }
+  return normalizeConversation(conversation);
 }
 
 export function markRunWaitingForCheckpoint(conversation, {
@@ -229,11 +267,17 @@ export function reconcileRunManifest(conversation, {
       ...reconciled.activeRun,
       status: manifest.status || reconciled.activeRun.status || 'running',
       recoveryStatus: 'needs-review',
+      checkpoint: manifest.checkpoint || reconciled.activeRun.checkpoint || null,
       manifest,
       manifestPath,
       reconciledAt,
     };
     if (manifest.status === 'interrupted' && !activeRun.interruptedAt) activeRun.interruptedAt = manifest.interruptedAt || reconciledAt;
+    if (manifest.status === 'waiting-checkpoint' && message) {
+      message.status = 'waiting-checkpoint';
+      message.statusText = 'Research Run 正在等待用户决策。';
+      message.checkpoint = activeRun.checkpoint;
+    }
     delete activeRun.manifestError;
     reconciled.activeRun = activeRun;
   }
@@ -250,6 +294,16 @@ export function archiveRecoveredRunForContinuation(conversation, {
   if (typeof nextRunId !== 'string' || !nextRunId) throw new Error('继续运行 ID 无效。');
   const archivedRun = {
     ...continued.activeRun,
+    ...(continued.activeRun.checkpoint
+      ? {
+          checkpoint: {
+            ...continued.activeRun.checkpoint,
+            decision: 'continued',
+            rationale: 'User chose to continue the Research Run from its durable Checkpoint.',
+            decidedAt: continuedAt,
+          },
+        }
+      : {}),
     resolution: 'continued',
     continuedByRunId: nextRunId,
     resolvedAt: continuedAt,
@@ -271,7 +325,7 @@ export function prepareConversationForNextRun(conversation, {
   continuation = false,
 } = {}) {
   const prepared = normalizeConversation(conversation);
-  if (prepared.activeRun?.recoveryStatus === 'needs-review' && !continuation) {
+  if ((prepared.activeRun?.recoveryStatus === 'needs-review' || isRunAwaitingResolution(prepared.activeRun?.status)) && !continuation) {
     throw new Error('当前会话有尚未处理的已恢复运行，请先复核并显式继续。');
   }
   if (continuation) {
@@ -297,10 +351,13 @@ Last recorded status: ${manifest.status || run.status || 'unknown'}
 Last recorded step: ${manifest.lastStep || 'not recorded'}`
     : `Run Manifest unavailable: ${run.manifestError || 'not recorded'}
 Treat all prior side effects as unknown.`;
+  const checkpointSummary = run.checkpoint
+    ? `Checkpoint ${run.checkpoint.id || 'unknown'} (${run.checkpoint.type || 'manual'}) was continued by the user at the Checkpoint decision.\n`
+    : '';
   return `[Application-created continuation brief]
-The previous research run ${run.runId} was interrupted before completion.
+The previous Research Run ${run.runId} requires continuation from its recorded state.
 ${manifestSummary}
-Side-effect receipts:
+${checkpointSummary}Side-effect receipts:
 ${sideEffectLines}
 Partial assistant output:
 ${message?.content || '(no partial output was saved)'}
@@ -313,16 +370,20 @@ export function buildRunReplayGuard(conversation) {
   const receipts = Array.isArray(manifest?.sideEffects)
     ? manifest.sideEffects.map((effect) => ({ ...effect }))
     : [];
-  const failClosed = !manifest || manifest.sideEffectLedgerStatus !== 'complete' || receipts.length > 0;
-  return { failClosed, blockedTools: failClosed ? ['*'] : [], receipts };
+  return {
+    ledgerStatus: manifest?.sideEffectLedgerStatus || (receipts.length ? 'uncertain' : 'unknown'),
+    receipts,
+  };
 }
 
 export function canContinueRecoveredRun(conversation) {
   const run = conversation?.activeRun;
+  const awaitingDecision = run?.recoveryStatus === 'needs-review' || run?.status === 'waiting-checkpoint';
+  const hasManifestContext = run?.manifest || run?.manifestError || (run?.status === 'waiting-checkpoint' && run?.manifestPath);
   return Boolean(
     run
-    && run.recoveryStatus === 'needs-review'
-    && (run.manifest || run.manifestError),
+    && awaitingDecision
+    && hasManifestContext,
   );
 }
 

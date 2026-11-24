@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +18,7 @@ BRIDGE = ROOT / "science_agent" / "bridge.py"
 PATCH = ROOT / "science_agent" / "harness.patch.yml"
 
 from science_agent.research_runtime import verified_claim_records
-from science_agent.bridge import answer_approval_request, summarise_notification
+from science_agent.bridge import ApprovalGate, answer_approval_request, summarise_notification
 
 
 class BridgeSmokeTests(unittest.TestCase):
@@ -163,7 +166,7 @@ class BridgeSmokeTests(unittest.TestCase):
             }
             env = dict(os.environ)
             env["PYTHONPATH"] = str(fake_package) + os.pathsep + env.get("PYTHONPATH", "")
-            env["DEEPSEEK_API_KEY"] = "sk-smoke"
+            env.pop("DEEPSEEK_API_KEY", None)
             env["DSH_MODEL"] = "smoke-model"
             completed = subprocess.run(
                 [sys.executable, str(BRIDGE)],
@@ -291,8 +294,167 @@ class BridgeSmokeTests(unittest.TestCase):
 
 
 class BridgePromptEvidenceTests(unittest.TestCase):
-    def test_approval_request_for_blocked_tool_is_rejected(self) -> None:
+    def test_bridge_waits_for_user_approval_before_allowing_a_new_side_effect(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="scientia-approval-") as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            home = root / "dsh-home"
+            fake_package = root / "fake-package"
+            workspace.mkdir()
+            home.mkdir()
+            fake_package.mkdir()
+            (fake_package / "deepseek_harness.py").write_text(textwrap.dedent("""
+                import json
+                import threading
+                from pathlib import Path
+                from types import SimpleNamespace
+
+                class Result:
+                    session_id = "approval-session"
+                    finish_reason = "completed"
+                    final_response = "The approved side effect completed."
+
+                class Client:
+                    def __init__(self):
+                        self.requests = 0
+                        self.answered = threading.Event()
+                        self.response = None
+
+                    def next_request(self):
+                        if self.requests:
+                            raise RuntimeError("no more approval requests")
+                        self.requests += 1
+                        return SimpleNamespace(
+                            id="approval-1",
+                            method="approval/request",
+                            payload={
+                                "toolName": "file_write",
+                                "callId": "call-1",
+                                "reason": "Write report.md",
+                            },
+                        )
+
+                    def respond(self, request_id, result):
+                        self.response = {"requestId": request_id, **result}
+                        self.answered.set()
+
+                class DeepSeekHarness:
+                    def __init__(self, **kwargs):
+                        self.cwd = Path(kwargs["cwd"])
+                        self.client = Client()
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, exc_type, exc, traceback):
+                        return False
+
+                    def run(self, prompt, session_id=None, on_notification=None):
+                        if not self.client.answered.wait(10):
+                            raise RuntimeError("approval decision was not received")
+                        (self.cwd / ".science" / "approval-result.json").write_text(
+                            json.dumps(self.client.response),
+                            encoding="utf-8",
+                        )
+                        return Result()
+            """), encoding="utf-8")
+            request = {
+                "runId": "run-approval",
+                "conversationId": "conversation-approval",
+                "prompt": "Write the requested report.",
+                "workspace": str(workspace),
+                "dshHome": str(home),
+                "patchPath": str(PATCH),
+                "maxTokens": 4096,
+                "modelRouting": {"provider": "local-provider", "model": "local-model", "mode": "auto"},
+            }
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(fake_package) + os.pathsep + env.get("PYTHONPATH", "")
+            env.pop("DEEPSEEK_API_KEY", None)
+            process = subprocess.Popen(
+                [sys.executable, str(BRIDGE)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                cwd=str(ROOT),
+                env=env,
+                bufsize=1,
+            )
+            self.addCleanup(lambda: process.kill() if process.poll() is None else None)
+            messages: queue.Queue[dict] = queue.Queue()
+
+            def read_events() -> None:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    if line.strip():
+                        messages.put(json.loads(line))
+
+            reader = threading.Thread(target=read_events, daemon=True)
+            reader.start()
+            assert process.stdin is not None
+            process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+            process.stdin.flush()
+
+            approval = None
+            result = None
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and result is None:
+                message = messages.get(timeout=max(0.1, deadline - time.monotonic()))
+                if message.get("type") == "approval":
+                    approval = message
+                    process.stdin.write(json.dumps({
+                        "type": "approval-response",
+                        "runId": request["runId"],
+                        "requestId": message["requestId"],
+                        "outcome": "allowed-once",
+                    }) + "\n")
+                    process.stdin.flush()
+                elif message.get("type") == "result":
+                    result = message
+
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=10), 0)
+            reader.join(timeout=2)
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
+            self.assertIsNotNone(approval)
+            self.assertIsNotNone(result)
+            response = json.loads((workspace / ".science" / "approval-result.json").read_text(encoding="utf-8"))
+            self.assertEqual(response, {"requestId": "approval-1", "outcome": "allowed-once"})
+
+    def test_approval_gate_emits_the_request_and_waits_for_the_user_decision(self) -> None:
+        emitted = []
+
+        def emit_request(payload):
+            emitted.append(payload)
+            gate.resolve(payload["requestId"], "allowed-once")
+
+        gate = ApprovalGate(emit_request)
+        outcome = gate.request("run-1", {
+            "requestId": "approval-3",
+            "toolName": "file_write",
+            "callId": "call-3",
+            "reason": "Write report.md",
+        })
+
+        self.assertEqual(outcome, "allowed-once")
+        self.assertEqual(emitted, [{
+            "type": "approval",
+            "runId": "run-1",
+            "requestId": "approval-3",
+            "toolName": "file_write",
+            "callId": "call-3",
+            "reason": "Write report.md",
+            "message": "Research Run requests approval for file_write.",
+        }])
+
+    def test_replayed_approval_request_is_rejected_before_asking_the_user(self) -> None:
         responses = []
+        asked = []
 
         class Client:
             def respond(self, request_id, result):
@@ -301,18 +463,44 @@ class BridgePromptEvidenceTests(unittest.TestCase):
         incoming = SimpleNamespace(
             id="approval-1",
             method="approval/request",
-            payload={"toolName": "file_write"},
+            payload={"toolName": "file_write", "callId": "call-1"},
         )
 
         outcome = answer_approval_request(
             Client(),
-            {"failClosed": True, "blockedTools": ["*"]},
+            {"receipts": [{"toolName": "file_write", "callId": "call-1", "status": "started"}]},
             incoming,
             lambda _message: None,
+            lambda _request: asked.append("asked") or "allowed-once",
         )
 
         self.assertEqual(outcome, "rejected")
         self.assertEqual(responses, [("approval-1", {"outcome": "rejected"})])
+        self.assertEqual(asked, [])
+
+    def test_new_approval_request_is_decided_by_the_user(self) -> None:
+        responses = []
+
+        class Client:
+            def respond(self, request_id, result):
+                responses.append((request_id, result))
+
+        incoming = SimpleNamespace(
+            id="approval-2",
+            method="approval/request",
+            payload={"toolName": "file_write", "callId": "call-2", "reason": "Write report.md"},
+        )
+
+        outcome = answer_approval_request(
+            Client(),
+            {"receipts": [{"toolName": "file_write", "callId": "call-1", "status": "started"}]},
+            incoming,
+            lambda _message: None,
+            lambda request: "allowed-once" if request["callId"] == "call-2" else "rejected",
+        )
+
+        self.assertEqual(outcome, "allowed-once")
+        self.assertEqual(responses, [("approval-2", {"outcome": "allowed-once"})])
 
     def test_tool_notifications_retain_call_identity_for_side_effect_receipts(self) -> None:
         notification = SimpleNamespace(

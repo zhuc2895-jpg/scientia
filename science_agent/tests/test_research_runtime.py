@@ -881,15 +881,20 @@ class ResearchRuntimeTests(unittest.TestCase):
                     "usageStatus": "unknown",
                 })
 
-    def test_replay_guard_rejects_only_tools_with_uncertain_receipts(self) -> None:
-        guard = {"blockedTools": ["file_write", "web_fetch"]}
+    def test_replay_guard_rejects_recorded_calls_and_requests_user_for_new_calls(self) -> None:
+        guard = {
+            "receipts": [{
+                "kind": "write",
+                "toolName": "file_write",
+                "callId": "call-1",
+                "status": "started",
+            }],
+        }
+        self.assertEqual(approval_outcome_for_tool(guard, "file_write", "call-1"), "rejected")
+        self.assertEqual(approval_outcome_for_tool(guard, "file_write", "call-2"), "request-user")
+        self.assertEqual(approval_outcome_for_tool(guard, "different_tool", "call-1"), "rejected")
         self.assertEqual(approval_outcome_for_tool(guard, "file_write"), "rejected")
-        self.assertEqual(approval_outcome_for_tool(guard, "web_fetch"), "rejected")
-        self.assertEqual(approval_outcome_for_tool(guard, "data_analysis"), "allowed-once")
-        self.assertEqual(
-            approval_outcome_for_tool({"failClosed": True, "blockedTools": ["*"]}, "bash"),
-            "rejected",
-        )
+        self.assertEqual(approval_outcome_for_tool({}, "file_write", "call-3"), "request-user")
 
 
 if __name__ == "__main__":

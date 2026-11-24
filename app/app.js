@@ -23,10 +23,9 @@ import {
   buildRunReplayGuard,
   cancelRecoveredRun,
   canContinueRecoveredRun,
+  applyRuntimeLifecycleEvent,
   conversationSnapshot,
   markRunInterrupted,
-  markRunRunning,
-  markRunWaitingForCheckpoint,
   prepareConversationForNextRun,
   reconcileRunManifest,
   recoverInterruptedRuns,
@@ -954,8 +953,12 @@ function emptyAssistantMarkup(message) {
   }
   if (message.status === 'waiting-checkpoint') {
     const conversation = activeConversation();
+    const canContinue = conversation?.activeRun?.assistantId === message.id && canContinueRecoveredRun(conversation);
     const canTerminate = conversation?.activeRun?.assistantId === message.id;
-    return `<div class="message-needs-review"><strong>Research Run 正在等待 Checkpoint</strong><span>${escapeHTML(message.statusText || 'Research Run 正在等待用户决策。')}</span>${canTerminate ? '<div class="run-review-actions"><button type="button" class="cancel-run-button" data-cancel-run="true">取消 Research Run</button></div>' : ''}</div>${message.content ? `<div class="markdown">${renderMarkdown(message.content)}</div>` : ''}`;
+    const controls = canContinue || canTerminate
+      ? `<div class="run-review-actions">${canContinue ? '<button type="button" class="continue-run-button" data-continue-run="true">继续 Research Run</button>' : ''}${canTerminate ? '<button type="button" class="cancel-run-button" data-cancel-run="true">取消 Research Run</button>' : ''}</div>`
+      : '';
+    return `<div class="message-needs-review"><strong>Research Run 正在等待 Checkpoint</strong><span>${escapeHTML(message.statusText || 'Research Run 正在等待用户决策。')}</span>${controls}</div>${message.content ? `<div class="markdown">${renderMarkdown(message.content)}</div>` : ''}`;
   }
   if (message.status === 'needs-review') {
     const conversation = activeConversation();
@@ -1568,7 +1571,7 @@ async function interruptRun(event) {
   }
 }
 
-function handleAgentEvent(event) {
+async function handleAgentEvent(event) {
   if (!event || event.type === 'log') return;
 
   if (event.type === 'daemon_status') {
@@ -1604,10 +1607,7 @@ function handleAgentEvent(event) {
   }
   if (event.type === 'ready') {
     if (conversation?.activeRun?.runId === run.runId) {
-      conversation = markRunRunning(conversation, {
-        startedAt: nowISO(),
-        statusText: 'Harness 已连接，正在执行研究',
-      });
+      conversation = applyRuntimeLifecycleEvent(conversation, event, { at: nowISO() });
       state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
     }
     const active = conversation?.activities.find((activity) => activity.status === 'active');
@@ -1639,12 +1639,7 @@ function handleAgentEvent(event) {
   }
   if (event.type === 'checkpoint') {
     if (conversation) {
-      conversation = markRunWaitingForCheckpoint(conversation, {
-        checkpoint: event.checkpoint || { id: `checkpoint-${run.runId}`, type: 'user-requested' },
-        manifestPath: event.run?.manifestPath || conversation.activeRun?.manifestPath || null,
-        usage: event.usage || null,
-        at: nowISO(),
-      });
+      conversation = applyRuntimeLifecycleEvent(conversation, event, { at: nowISO() });
       if (message && event.text) message.content = event.text;
       state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
     }
@@ -1652,6 +1647,20 @@ function handleAgentEvent(event) {
     state.activeRun = null;
     if (conversation) void persistConversation(conversation);
     renderAll();
+    return;
+  }
+  if (event.type === 'approval') {
+    const request = `${event.message || `Research Run 请求执行 ${event.toolName || '工具操作'}。`}${event.reason ? `\n\n${event.reason}` : ''}\n\n是否允许本次操作？`;
+    const outcome = window.confirm(request) ? 'allowed-once' : 'rejected';
+    try {
+      await bridge.resolveAgentApproval({
+        runId: event.runId,
+        requestId: event.requestId,
+        outcome,
+      });
+    } catch (error) {
+      showToast(error.message || '无法提交 Research Run 审批决定。', 6000);
+    }
     return;
   }
   if (event.type === 'interrupted') {
@@ -1752,11 +1761,27 @@ async function sendResearchTask({ promptOverride = null, displayContent = null, 
 }
 
 async function continueRecoveredRun(messageId) {
-  const conversation = activeConversation();
-  const run = conversation?.activeRun;
+  let conversation = activeConversation();
+  let run = conversation?.activeRun;
   if (!conversation || !run || run.assistantId !== messageId || !canContinueRecoveredRun(conversation)) {
     showToast('没有可继续的已恢复研究运行。');
     return;
+  }
+  if (run.status === 'waiting-checkpoint' && !run.manifest && !run.manifestError && state.config?.workspace) {
+    try {
+      const recovery = await bridge.recoverRun({
+        workspace: state.config.workspace,
+        conversationId: conversation.id,
+        runId: run.runId,
+      });
+      conversation = reconcileRunManifest(conversation, recovery);
+      state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
+      await persistConversation(conversation);
+      run = conversation.activeRun;
+    } catch (error) {
+      run.manifestError = error.message || 'Run Manifest unavailable';
+      await persistConversation(conversation);
+    }
   }
   const message = conversation.messages.find((item) => item.id === messageId);
   const sideEffects = Array.isArray(run.manifest?.sideEffects) ? run.manifest.sideEffects : [];
@@ -1769,7 +1794,9 @@ async function continueRecoveredRun(messageId) {
   const continuationPrompt = buildRunContinuationPrompt(conversation, messageId);
   await sendResearchTask({
     promptOverride: continuationPrompt,
-    displayContent: '复核上一轮已中断的研究进度，并从安全位置继续。',
+    displayContent: run.status === 'waiting-checkpoint'
+      ? '按 Checkpoint 决定继续 Research Run。'
+      : '复核上一轮已中断的研究进度，并从安全位置继续。',
     continuation: true,
   });
 }
@@ -2920,6 +2947,7 @@ function createPreviewBridge() {
       });
       return { checkpointed: true };
     },
+    async resolveAgentApproval() { return { forwarded: true }; },
     async recoverRun() { return null; },
     async cancelRecoveredRun() { return { manifest: { status: 'cancelled' }, manifestPath: null }; },
     onAgentEvent(callback) { listener = callback; return () => { listener = null; }; },

@@ -1222,6 +1222,10 @@ function installIpc() {
   ipcMain.handle('agent:run', async (event, payload) => runAgent(payload, event.sender));
   ipcMain.handle('agent:cancel', async (_event, runId) => cancelAgent(runId));
   ipcMain.handle('agent:checkpoint', async (_event, runId) => checkpointAgent(runId));
+  ipcMain.handle('agent:approval', async (_event, payload) => {
+    if (!runtimeManager) return { forwarded: false };
+    return runtimeManager.approve(payload?.runId, payload?.requestId, payload?.outcome);
+  });
   ipcMain.handle('research:recover-run', async (_event, payload) => {
     const workspace = normalizeWorkspace(payload?.workspace);
     const projectWorkspace = productRepository.getActiveResearchWorkspacePath();
@@ -1249,7 +1253,7 @@ function installIpc() {
     const workspace = normalizeWorkspace(payload?.workspace);
     const projectWorkspace = productRepository.getActiveResearchWorkspacePath();
     if (!projectWorkspace || pathKey(workspace) !== pathKey(projectWorkspace)) {
-      throw new Error('只能从当前 Research Project 的 Research Workspace 终止运行。');
+      throw new Error('只能从当前 Research Project 的 Research Workspace 取消 Research Run。');
     }
     const existing = productRepository.getResearchRun(payload?.runId);
     let cancelled;
@@ -1258,7 +1262,7 @@ function installIpc() {
         workspace,
         conversationId: payload?.conversationId,
         runId: payload?.runId,
-        reason: 'User cancelled the interrupted Research Run.',
+        reason: 'User cancelled the pending Research Run.',
       });
     } catch (error) {
       if (error?.code !== 'ENOENT' || !existing) throw error;
@@ -1269,7 +1273,7 @@ function installIpc() {
       };
     }
     if (isRunAwaitingResolution(existing?.status)) {
-      productRepository.resolveInterruptedResearchRun({
+      productRepository.resolvePendingResearchRun({
         runId: payload.runId,
         resolution: 'cancelled',
       });
@@ -1338,7 +1342,7 @@ if (!singleInstance) {
       configuredResearchWorkspace: config?.workspace || (configReadError ? '' : defaultWorkspace()),
       ensureResearchWorkspace,
     });
-    productRepository.recoverUnfinishedResearchRuns();
+    productRepository.recoverResearchRunsAfterRestart();
     runtimeManager = createDaemonManager({
       app,
       rootPath: ROOT,

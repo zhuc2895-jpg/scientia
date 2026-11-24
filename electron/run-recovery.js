@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { isTerminalResearchRun, isUnfinishedResearchRun } from '../app/research-run.js';
+import { isTerminalResearchRun, requiresRestartRecovery } from '../app/research-run.js';
 
 function safeIdentifier(value, label) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) {
@@ -93,7 +93,7 @@ export async function recoverRunManifest({
     runId,
     status: 'interrupted',
     at: recoveredAt,
-    shouldTransition: isUnfinishedResearchRun,
+    shouldTransition: requiresRestartRecovery,
     patch: () => ({
       interruptedAt: recoveredAt,
       recoveryReason: 'application-restart',
