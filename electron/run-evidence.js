@@ -149,3 +149,32 @@ export async function verifyRunEvidenceEntries({ workspace, sources = [], entrie
   }
   return verifiedEntries;
 }
+
+export async function reverifyRunEvidenceRecord({ workspace, sources = [], record } = {}) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('要重新核验的 Evidence Record 不存在。');
+  const source = sources.find((candidate) => candidate?.id === record.sourceId);
+  if (!source) throw new Error('依赖的 Source Record 已移除，无法重新核验。');
+  if (source.freshnessState !== 'current') throw new Error('Source 内容仍为 stale；请先刷新并接受当前版本。');
+  if (source.verificationState !== 'verified') throw new Error('Source 尚未重新核验；请先完成 Source 核验。');
+  const [entry] = await verifyRunEvidenceEntries({
+    workspace,
+    sources: [source],
+    entries: [{
+      claim: record.claim,
+      locator: record.locator,
+      quote: record.quote,
+      confidence: record.confidence,
+      relation: record.relation,
+      citationNumber: record.citationNumber,
+      sourceId: source.id,
+      source: source.id,
+      sourceContentHash: source.observedContentHash || source.contentHash,
+      supersedesId: record.id,
+      metadata: {
+        ...record.metadata,
+        reverifiedAt: new Date().toISOString(),
+      },
+    }],
+  });
+  return entry;
+}

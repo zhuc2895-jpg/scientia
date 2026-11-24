@@ -8,6 +8,7 @@ import test from 'node:test';
 import {
   parseEvidenceLedger,
   readVerifiedRunEvidence,
+  reverifyRunEvidenceRecord,
   verifyRunEvidenceEntries,
 } from '../run-evidence.js';
 
@@ -220,4 +221,57 @@ test('run evidence refuses stale or unverified Sources', async (t) => {
 
   assert.equal(entries[0].verificationState, 'unverified');
   assert.match(entries[0].metadata.verificationError, /stale|过期/i);
+});
+
+test('re-verification checks the current full text and supersedes the stale record', async (t) => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-evidence-reverify-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  mkdirSync(path.join(workspace, '.science', 'sources'), { recursive: true });
+  const content = '# Paper\n\nThe trial reports a reproducible improvement.\n';
+  writeFileSync(path.join(workspace, '.science', 'sources', 'paper.md'), content, 'utf8');
+  const contentHash = createHash('sha256').update(content).digest('hex');
+  const source = verifiedSource(contentHash);
+  const record = {
+    id: 'evidence-old',
+    sourceId: source.id,
+    claim: 'The trial reports a reproducible improvement.',
+    locator: 'line:3',
+    quote: 'reproducible improvement',
+    confidence: 'high',
+    relation: 'supports',
+    metadata: { verificationError: 'Earlier verification failed.' },
+  };
+
+  const entry = await reverifyRunEvidenceRecord({ workspace, sources: [source], record });
+
+  assert.equal(entry.verificationState, 'verified');
+  assert.equal(entry.supersedesId, record.id);
+  assert.equal(entry.metadata.deterministicVerification.contentHash, contentHash);
+  assert.equal(entry.metadata.verificationError, undefined);
+});
+
+test('failed re-verification records an unverified superseding version', async (t) => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-evidence-reverify-fail-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  mkdirSync(path.join(workspace, '.science', 'sources'), { recursive: true });
+  const content = '# Paper\n\nThe trial reports a reproducible improvement.\n';
+  writeFileSync(path.join(workspace, '.science', 'sources', 'paper.md'), content, 'utf8');
+  const contentHash = createHash('sha256').update(content).digest('hex');
+  const source = verifiedSource(contentHash);
+  const record = {
+    id: 'evidence-old',
+    sourceId: source.id,
+    claim: 'The trial reports an unsupported result.',
+    locator: 'line:3',
+    quote: 'unsupported result',
+    confidence: 'high',
+    relation: 'supports',
+    metadata: {},
+  };
+
+  const entry = await reverifyRunEvidenceRecord({ workspace, sources: [source], record });
+
+  assert.equal(entry.verificationState, 'unverified');
+  assert.equal(entry.supersedesId, record.id);
+  assert.match(entry.metadata.verificationError, /短引文/);
 });

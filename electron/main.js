@@ -12,7 +12,7 @@ import { createDaemonManager } from './runtime.js';
 import { openProductRepository } from './product-repository.js';
 import { createAppLifecycle } from './app-lifecycle.js';
 import { readRunManifest } from './run-recovery.js';
-import { readVerifiedRunEvidence, verifyRunEvidenceEntries } from './run-evidence.js';
+import { readVerifiedRunEvidence, reverifyRunEvidenceRecord, verifyRunEvidenceEntries } from './run-evidence.js';
 import { createStageArtifactStore } from './stage-artifacts.js';
 import { captureSecretFromUser } from './native-secret-input.js';
 import { createImportAuthorizer } from './import-authorizer.js';
@@ -965,31 +965,12 @@ async function reverifyProjectEvidence({ id } = {}) {
   const projectId = productRepository.loadState().activeProjectId;
   const record = productRepository.getEvidence(id);
   if (!record) throw new Error('要重新核验的 Evidence Record 不存在。');
-  const source = productRepository.getSource(record.sourceId);
-  if (!source) throw new Error('依赖的 Source Record 已移除，无法重新核验。');
-  if (source.freshnessState !== 'current') throw new Error('Source 内容仍为 stale；请先刷新并接受当前版本。');
-  if (source.verificationState !== 'verified') throw new Error('Source 尚未重新核验；请先完成 Source 核验。');
   const workspace = productRepository.getActiveResearchWorkspacePath();
   if (!workspace) throw new Error('当前 Research Project 尚未绑定 Research Workspace。');
-  const [entry] = await verifyRunEvidenceEntries({
+  const entry = await reverifyRunEvidenceRecord({
     workspace,
-    sources: [source],
-    entries: [{
-      claim: record.claim,
-      locator: record.locator,
-      quote: record.quote,
-      confidence: record.confidence,
-      relation: record.relation,
-      citationNumber: record.citationNumber,
-      sourceId: source.id,
-      source: source.id,
-      sourceContentHash: source.observedContentHash || source.contentHash,
-      supersedesId: record.id,
-      metadata: {
-        ...record.metadata,
-        reverifiedAt: new Date().toISOString(),
-      },
-    }],
+    sources: productRepository.loadState().sources,
+    record,
   });
   if (activeProjectChanged(projectId)) {
     throw new Error('Research Project 在 Evidence 核验期间发生了变化，请重试。');
