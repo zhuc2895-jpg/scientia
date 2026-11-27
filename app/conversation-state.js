@@ -4,7 +4,12 @@ import {
   isUnfinishedResearchRun,
   recoverInterruptedResearchRun,
   requiresRestartRecovery,
+  runtimeEventTransition,
 } from './research-run.js';
+import {
+  createResearchRunCheckpoint,
+  resolveResearchRunCheckpoint,
+} from './research-run-checkpoint.js';
 
 export function normalizeConversation(value, { now = new Date().toISOString() } = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -163,14 +168,18 @@ export function applyRuntimeLifecycleEvent(conversation, event, {
   at = new Date().toISOString(),
 } = {}) {
   if (!conversation || !event) return conversation;
-  if (event.type === 'ready') {
+  const transition = runtimeEventTransition(event);
+  if (!transition?.status) return normalizeConversation(conversation);
+  if (transition.status === 'running') {
     return markRunRunning(conversation, {
       startedAt: at,
-      statusText: 'Harness 已连接，正在执行研究',
+      statusText: event.type === 'checkpoint-resolved'
+        ? 'Research Run 已在 Checkpoint 决定后继续'
+        : 'Harness 已连接，正在执行研究',
       manifestPath: event.research?.manifestPath ?? conversation.activeRun?.manifestPath,
     });
   }
-  if (event.type === 'checkpoint') {
+  if (transition.status === 'waiting-checkpoint') {
     return markRunWaitingForCheckpoint(conversation, {
       checkpoint: event.checkpoint || { id: `checkpoint-${event.runId}`, type: 'user-requested' },
       manifestPath: event.run?.manifestPath || conversation.activeRun?.manifestPath || null,
@@ -178,7 +187,8 @@ export function applyRuntimeLifecycleEvent(conversation, event, {
       at,
     });
   }
-  if (event.type === 'interrupted') {
+  if (transition.status === 'interrupted') {
+    if (conversation.activeRun?.status === 'waiting-checkpoint') return conversation;
     return markRunInterrupted(conversation, {
       interruptedAt: at,
       statusText: 'Research Run 已中断，需要复核后可继续',
@@ -197,14 +207,12 @@ export function markRunWaitingForCheckpoint(conversation, {
 } = {}) {
   const waiting = normalizeConversation(conversation);
   if (!waiting.activeRun) throw new Error('当前会话没有正在等待 Checkpoint 的 Research Run。');
-  if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) {
-    throw new Error('Checkpoint 记录无效。');
-  }
+  const normalizedCheckpoint = createResearchRunCheckpoint(checkpoint);
   const message = waiting.messages.find((item) => item.id === waiting.activeRun.assistantId);
   waiting.activeRun = {
     ...waiting.activeRun,
     status: 'waiting-checkpoint',
-    checkpoint,
+    checkpoint: normalizedCheckpoint,
     usage: usage || waiting.activeRun.usage || null,
     manifestPath: manifestPath || waiting.activeRun.manifestPath || null,
     checkpointedAt: at,
@@ -212,7 +220,7 @@ export function markRunWaitingForCheckpoint(conversation, {
   if (message) {
     message.status = 'waiting-checkpoint';
     message.statusText = statusText;
-    message.checkpoint = checkpoint;
+    message.checkpoint = normalizedCheckpoint;
   }
   waiting.activities = waiting.activities.map((activity) => (
     activity.status === 'active' ? { ...activity, status: 'done' } : activity
@@ -267,7 +275,9 @@ export function reconcileRunManifest(conversation, {
       ...reconciled.activeRun,
       status: manifest.status || reconciled.activeRun.status || 'running',
       recoveryStatus: 'needs-review',
-      checkpoint: manifest.checkpoint || reconciled.activeRun.checkpoint || null,
+    checkpoint: manifest.checkpoint
+      ? createResearchRunCheckpoint(manifest.checkpoint)
+      : (reconciled.activeRun.checkpoint || null),
       manifest,
       manifestPath,
       reconciledAt,
@@ -288,6 +298,7 @@ export function reconcileRunManifest(conversation, {
 export function archiveRecoveredRunForContinuation(conversation, {
   continuedAt = new Date().toISOString(),
   nextRunId,
+  checkpointDecision,
 } = {}) {
   const continued = normalizeConversation(conversation);
   if (!continued.activeRun) throw new Error('当前会话没有可继续的已恢复运行。');
@@ -296,12 +307,11 @@ export function archiveRecoveredRunForContinuation(conversation, {
     ...continued.activeRun,
     ...(continued.activeRun.checkpoint
       ? {
-          checkpoint: {
-            ...continued.activeRun.checkpoint,
-            decision: 'continued',
-            rationale: 'User chose to continue the Research Run from its durable Checkpoint.',
+          checkpoint: resolveResearchRunCheckpoint(continued.activeRun.checkpoint, {
+            decision: checkpointDecision?.decision || 'continued',
+            rationale: checkpointDecision?.rationale,
             decidedAt: continuedAt,
-          },
+          }),
         }
       : {}),
     resolution: 'continued',
@@ -323,13 +333,14 @@ export function prepareConversationForNextRun(conversation, {
   nextRunId,
   continuedAt = new Date().toISOString(),
   continuation = false,
+  checkpointDecision,
 } = {}) {
   const prepared = normalizeConversation(conversation);
   if ((prepared.activeRun?.recoveryStatus === 'needs-review' || isRunAwaitingResolution(prepared.activeRun?.status)) && !continuation) {
     throw new Error('当前会话有尚未处理的已恢复运行，请先复核并显式继续。');
   }
   if (continuation) {
-    return archiveRecoveredRunForContinuation(prepared, { continuedAt, nextRunId });
+    return archiveRecoveredRunForContinuation(prepared, { continuedAt, nextRunId, checkpointDecision });
   }
   return prepared;
 }
@@ -389,6 +400,7 @@ export function canContinueRecoveredRun(conversation) {
 
 export function cancelRecoveredRun(conversation, {
   cancelledAt = new Date().toISOString(),
+  rationale,
 } = {}) {
   const cancelled = normalizeConversation(conversation);
   const run = cancelled.activeRun;
@@ -397,6 +409,15 @@ export function cancelRecoveredRun(conversation, {
   }
   const archivedRun = {
     ...run,
+    ...(run.checkpoint
+      ? {
+          checkpoint: resolveResearchRunCheckpoint(run.checkpoint, {
+            decision: 'cancelled',
+            rationale,
+            decidedAt: cancelledAt,
+          }),
+        }
+      : {}),
     status: 'cancelled',
     resolution: 'cancelled',
     resolvedAt: cancelledAt,
@@ -409,6 +430,7 @@ export function cancelRecoveredRun(conversation, {
     message.statusText = 'Research Run 已取消';
     message.content = message.content || 'Research Run 已由用户取消。';
     message.completedAt = cancelledAt;
+    if (archivedRun.checkpoint) message.checkpoint = archivedRun.checkpoint;
   }
   cancelled.activities = cancelled.activities.map((activity) => (
     activity.status === 'active' ? { ...activity, status: 'done' } : activity

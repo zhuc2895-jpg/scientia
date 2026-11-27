@@ -31,7 +31,11 @@ import {
   recoverInterruptedRuns,
   tryNormalizeConversation,
 } from './conversation-state.js';
-import { isRunAwaitingResolution, requiresModelApiKey } from './research-run.js';
+import { isRunAwaitingResolution } from './research-run.js';
+import {
+  createResearchRunCheckpoint,
+  researchRunCheckpointPrompt,
+} from './research-run-checkpoint.js';
 
 const bridge = window.scienceAgent ?? createPreviewBridge();
 const isPreview = !window.scienceAgent;
@@ -1157,7 +1161,7 @@ async function refreshWorkspace() {
 }
 
 function applyRuntimeState() {
-  const configured = Boolean((!requiresModelApiKey(state.config) || state.config?.apiKeyPresent) && state.config?.harnessInstalled);
+  const configured = Boolean(state.config?.apiKeyPresent && state.config?.harnessInstalled);
   const daemonState = state.daemon?.state || state.config?.daemon?.state || 'unconfigured';
   const busy = Boolean(state.activeRun) || daemonState === 'running';
   const starting = configured && ['starting', 'restarting'].includes(daemonState);
@@ -1643,24 +1647,36 @@ async function handleAgentEvent(event) {
       if (message && event.text) message.content = event.text;
       state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
     }
+    if (event.live) {
+      if (conversation) await persistConversation(conversation);
+      renderAll();
+      const checkpointDecision = chooseCheckpointDecision(event.checkpoint);
+      if (!checkpointDecision) return;
+      try {
+        await bridge.resolveRunCheckpoint({
+          runId: event.runId,
+          checkpointId: event.checkpoint.id,
+          decision: checkpointDecision.decision,
+          rationale: checkpointDecision.rationale,
+        });
+      } catch (error) {
+        showToast(error.message || '无法提交 Research Run Checkpoint 决定。', 6000);
+      }
+      return;
+    }
     clearInterval(state.elapsedTimer);
     state.activeRun = null;
     if (conversation) void persistConversation(conversation);
     renderAll();
     return;
   }
-  if (event.type === 'approval') {
-    const request = `${event.message || `Research Run 请求执行 ${event.toolName || '工具操作'}。`}${event.reason ? `\n\n${event.reason}` : ''}\n\n是否允许本次操作？`;
-    const outcome = window.confirm(request) ? 'allowed-once' : 'rejected';
-    try {
-      await bridge.resolveAgentApproval({
-        runId: event.runId,
-        requestId: event.requestId,
-        outcome,
-      });
-    } catch (error) {
-      showToast(error.message || '无法提交 Research Run 审批决定。', 6000);
+  if (event.type === 'checkpoint-resolved') {
+    if (conversation) {
+      conversation = applyRuntimeLifecycleEvent(conversation, event, { at: nowISO() });
+      state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
+      void persistConversation(conversation);
     }
+    renderAll();
     return;
   }
   if (event.type === 'interrupted') {
@@ -1670,13 +1686,18 @@ async function handleAgentEvent(event) {
   if (event.type === 'error') failRun(event);
 }
 
-async function sendResearchTask({ promptOverride = null, displayContent = null, continuation = false } = {}) {
+async function sendResearchTask({
+  promptOverride = null,
+  displayContent = null,
+  continuation = false,
+  checkpointDecision = null,
+} = {}) {
   if (state.activeRun) return;
   const text = (promptOverride ?? els.prompt.value).trim();
   if (!text && !state.pendingAttachments.length) return;
-  if (requiresModelApiKey(state.config) && !state.config?.apiKeyPresent) {
+  if (!state.config?.apiKeyPresent) {
     openSettings();
-    showToast('请先配置当前 Model Provider 的 API Key。');
+    showToast('请先配置 DeepSeek API Key。');
     return;
   }
   if (!state.config?.harnessInstalled) {
@@ -1696,7 +1717,12 @@ async function sendResearchTask({ promptOverride = null, displayContent = null, 
   const replayGuard = continuation ? buildRunReplayGuard(conversation) : null;
 
   try {
-    conversation = prepareConversationForNextRun(conversation, { continuedAt: createdAt, nextRunId: runId, continuation });
+    conversation = prepareConversationForNextRun(conversation, {
+      continuedAt: createdAt,
+      nextRunId: runId,
+      continuation,
+      checkpointDecision,
+    });
     state.conversations = state.conversations.map((item) => item.id === conversation.id ? conversation : item);
   } catch (error) {
     showToast(error.message || '当前 Conversation不能启动新的Research Run。');
@@ -1753,6 +1779,7 @@ async function sendResearchTask({ promptOverride = null, displayContent = null, 
       evidenceMode: state.evidenceMode,
       mode: researchMode,
       continuationOfRunId,
+      checkpointDecision,
       replayGuard,
     });
   } catch (error) {
@@ -1784,6 +1811,12 @@ async function continueRecoveredRun(messageId) {
     }
   }
   const message = conversation.messages.find((item) => item.id === messageId);
+  let checkpointDecision = null;
+  if (run.checkpoint) {
+    const rationale = window.prompt(`${researchRunCheckpointPrompt(run.checkpoint)}\n\n请记录继续该 Research Run 的理由：`);
+    if (!rationale?.trim()) return;
+    checkpointDecision = { decision: 'continued', rationale: rationale.trim() };
+  }
   const sideEffects = Array.isArray(run.manifest?.sideEffects) ? run.manifest.sideEffects : [];
   if (sideEffects.length) {
     const receiptLines = sideEffects.map((effect) => (
@@ -1798,6 +1831,7 @@ async function continueRecoveredRun(messageId) {
       ? '按 Checkpoint 决定继续 Research Run。'
       : '复核上一轮已中断的研究进度，并从安全位置继续。',
     continuation: true,
+    checkpointDecision,
   });
 }
 
@@ -1808,14 +1842,17 @@ async function cancelRunAwaitingResolution() {
     showToast('没有可取消的 Research Run。');
     return;
   }
-  if (!window.confirm('取消后不会自动重放任何未完成操作。已保存的研究记录仍会保留。是否继续？')) return;
+  const checkpointPrompt = run.checkpoint ? `${researchRunCheckpointPrompt(run.checkpoint)}\n\n` : '';
+  const rationale = window.prompt(`${checkpointPrompt}取消后不会自动重放任何未完成操作。请记录取消该 Research Run 的理由：`);
+  if (!rationale?.trim()) return;
   try {
     await bridge.cancelRecoveredRun({
       workspace: state.config?.workspace,
       conversationId: conversation.id,
       runId: run.runId,
+      rationale: rationale.trim(),
     });
-    const cancelled = cancelRecoveredRun(conversation);
+    const cancelled = cancelRecoveredRun(conversation, { rationale: rationale.trim() });
     state.conversations = state.conversations.map((item) => item.id === cancelled.id ? cancelled : item);
     await persistConversation(cancelled);
     renderAll();
@@ -1851,11 +1888,35 @@ async function requestRunCheckpoint() {
   const runId = state.activeRun?.runId;
   if (!runId) return;
   try {
-    await bridge.checkpointAgent(runId);
+    const checkpoint = createResearchRunCheckpoint({
+      id: `checkpoint-${runId}`,
+      type: 'user-requested',
+      trigger: 'The user requested a durable Research Run Checkpoint.',
+      risk: 'The Research Run will stop until the user chooses to continue or cancel it.',
+      options: ['Continue Research Run', 'Cancel Research Run'],
+      recommendation: 'Continue only after reviewing the latest recorded step and partial output.',
+      estimatedTimeCost: 'One continuation turn; model cost depends on remaining work.',
+      requestedAt: nowISO(),
+    });
+    await bridge.checkpointAgent({ runId, checkpoint });
     showToast('正在保存 Research Run Checkpoint。', 4000);
   } catch (error) {
     showToast(error.message || '无法保存 Research Run Checkpoint。', 6000);
   }
+}
+
+function chooseCheckpointDecision(checkpoint) {
+  const prompt = researchRunCheckpointPrompt(checkpoint);
+  const chooseFirst = window.confirm(`${prompt}\n\n选择“确定”采用第一项，选择“取消”采用第二项。`);
+  const rationale = window.prompt('请记录本次 Checkpoint 决定的理由：');
+  if (!rationale?.trim()) return null;
+  const toolCheckpoint = checkpoint.type === 'tool-authorization';
+  return {
+    decision: toolCheckpoint
+      ? (chooseFirst ? 'allowed-once' : 'rejected')
+      : (chooseFirst ? 'continued' : 'cancelled'),
+    rationale: rationale.trim(),
+  };
 }
 
 async function attachResearchFiles() {
@@ -1985,10 +2046,10 @@ function settingsStatusMarkup() {
   if (!config.harnessInstalled) {
     return `<span class="status-dot error"></span><span>${escapeHTML(config.harnessError || 'DeepSeek Harness SDK 未安装。')}</span>`;
   }
-  if (requiresModelApiKey(config) && !config.apiKeyPresent) {
+  if (!config.apiKeyPresent) {
     return '<span class="status-dot"></span><span>Harness SDK 已就绪，等待 API Key。</span>';
   }
-  return '<span class="status-dot online"></span><span>Harness SDK 已就绪，可运行单 Agent Research Run。</span>';
+  return '<span class="status-dot online"></span><span>DeepSeek Harness 已就绪，可运行单 Agent Research Run。</span>';
 }
 
 function populateSettings() {
@@ -2066,7 +2127,7 @@ async function captureApiKey() {
     state.config = await bridge.setApiKey();
     populateSettings();
     renderAll();
-    showToast('Model Provider API Key 已由主进程安全保存。');
+    showToast('DeepSeek API Key 已由主进程安全保存。');
   } catch (error) {
     showToast(error.message || '无法保存 API Key。');
   } finally {
@@ -2080,7 +2141,7 @@ async function clearApiKey() {
     state.config = await bridge.clearApiKey();
     populateSettings();
     renderAll();
-    showToast('Model Provider API Key 已移除。');
+    showToast('DeepSeek API Key 已移除。');
   } catch (error) {
     showToast(error.message || '无法移除 API Key。');
   } finally {
@@ -2522,7 +2583,7 @@ async function init() {
 
   if (!isPreview && (
     state.requiresResearchWorkspaceBinding
-    || (requiresModelApiKey(state.config) && !state.config?.apiKeyPresent)
+    || !state.config?.apiKeyPresent
     || !state.config?.harnessInstalled
   )) {
     setTimeout(openSettings, 350);
@@ -2937,17 +2998,18 @@ function createPreviewBridge() {
       listener?.({ type: 'cancelled', runId });
       return { cancelled: true };
     },
-    async checkpointAgent(runId) {
+    async checkpointAgent(payload) {
+      const { runId, checkpoint } = payload || {};
       clearTimeout(activeTimer);
       listener?.({
         type: 'checkpoint',
         runId,
         message: 'Research Run is waiting for a durable Checkpoint.',
-        checkpoint: { id: `checkpoint-${runId}`, type: 'user-requested' },
+        checkpoint,
       });
       return { checkpointed: true };
     },
-    async resolveAgentApproval() { return { forwarded: true }; },
+    async resolveRunCheckpoint() { return { forwarded: true }; },
     async recoverRun() { return null; },
     async cancelRecoveredRun() { return { manifest: { status: 'cancelled' }, manifestPath: null }; },
     onAgentEvent(callback) { listener = callback; return () => { listener = null; }; },

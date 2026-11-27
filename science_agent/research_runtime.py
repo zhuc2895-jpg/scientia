@@ -18,6 +18,10 @@ import zipfile
 import zlib
 
 from science_agent.citation_audit import audit_citations
+from science_agent.checkpoint_contract import (
+    create_research_run_checkpoint as create_checkpoint_contract,
+    resolve_research_run_checkpoint as resolve_checkpoint_contract,
+)
 
 IGNORED_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".idea", ".vscode", "dist", "build"}
 HASH_LIMIT_BYTES = 32 * 1024 * 1024
@@ -138,7 +142,7 @@ def side_effect_receipt(tool_name: str, *, call_id: str | None, status: str) -> 
     }
 
 
-def approval_outcome_for_tool(
+def checkpoint_replay_status(
     replay_guard: dict[str, Any] | None,
     tool_name: str,
     call_id: str | None = None,
@@ -165,6 +169,18 @@ def _safe_key(value: str, fallback: str) -> str:
 
 def _relative(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
+
+
+def _research_run_manifest_path(workspace: Path, run_context: dict[str, Any]) -> Path:
+    return (
+        workspace
+        / ".science"
+        / "runs"
+        / str(run_context["sessionKey"])
+        / str(run_context["runKey"])
+        / "manifest.json"
+    )
+
 
 def _one_line(value: Any, limit: int = 320) -> str:
     text = str(value or "").replace("`", "'").replace("\r", " ").replace("\n", " ").strip()
@@ -616,14 +632,7 @@ def record_research_run_progress(
 ) -> dict[str, Any]:
     """Persist the latest observable step so interruption review has context."""
     workspace = workspace.resolve()
-    manifest_path = (
-        workspace
-        / ".science"
-        / "runs"
-        / str(run_context["sessionKey"])
-        / str(run_context["runKey"])
-        / "manifest.json"
-    )
+    manifest_path = _research_run_manifest_path(workspace, run_context)
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -658,6 +667,69 @@ def record_research_run_progress(
         "sideEffects": side_effects,
         "sideEffectLedgerStatus": ledger_status or manifest.get("sideEffectLedgerStatus") or "tracking",
         "updatedAt": updated_at,
+    })
+    _write_json(manifest_path, manifest)
+    return manifest
+
+
+def record_research_run_checkpoint(
+    workspace: Path,
+    *,
+    run_context: dict[str, Any],
+    checkpoint: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist a complete pending Checkpoint before the process waits for a decision."""
+    workspace = workspace.resolve()
+    manifest_path = _research_run_manifest_path(workspace, run_context)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("status") in TERMINAL_RUN_STATUSES:
+        return manifest
+    normalized = create_checkpoint_contract(checkpoint)
+    at = utc_now()
+    manifest.update({
+        "status": "waiting-checkpoint",
+        "checkpoint": normalized,
+        "checkpointedAt": at,
+        "updatedAt": at,
+        "statusHistory": [
+            *(manifest.get("statusHistory") if isinstance(manifest.get("statusHistory"), list) else []),
+            {"status": "waiting-checkpoint", "at": at},
+        ],
+    })
+    _write_json(manifest_path, manifest)
+    return manifest
+
+
+def resolve_research_run_checkpoint(
+    workspace: Path,
+    *,
+    run_context: dict[str, Any],
+    checkpoint: dict[str, Any],
+    decision: str,
+    rationale: str,
+    decided_at: str | None = None,
+) -> dict[str, Any]:
+    """Persist the durable user decision and resume the live Research Run."""
+    workspace = workspace.resolve()
+    manifest_path = _research_run_manifest_path(workspace, run_context)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("status") in TERMINAL_RUN_STATUSES:
+        return manifest
+    normalized = resolve_checkpoint_contract(
+        checkpoint,
+        decision=decision,
+        rationale=rationale,
+        decided_at=decided_at,
+    )
+    at = normalized["decidedAt"]
+    manifest.update({
+        "status": "running",
+        "checkpoint": normalized,
+        "updatedAt": at,
+        "statusHistory": [
+            *(manifest.get("statusHistory") if isinstance(manifest.get("statusHistory"), list) else []),
+            {"status": "running", "at": at},
+        ],
     })
     _write_json(manifest_path, manifest)
     return manifest

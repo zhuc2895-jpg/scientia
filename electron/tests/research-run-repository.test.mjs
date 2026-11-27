@@ -61,7 +61,16 @@ test('research run lifecycle and manifest metadata survive repository restart', 
     runId: 'run-1',
     status: 'waiting-checkpoint',
     at: '2026-11-17T00:02:00.000Z',
-    checkpoint: { type: 'external-transmission' },
+    checkpoint: {
+      id: 'checkpoint-external-transmission',
+      type: 'external-transmission',
+      trigger: 'The Research Run requests an external transmission.',
+      risk: 'Project content may leave the local workspace.',
+      options: ['Allow once', 'Reject'],
+      recommendation: 'Allow only when the policy permits this transmission.',
+      estimatedTimeCost: 'One external request.',
+      requestedAt: '2026-11-17T00:02:00.000Z',
+    },
   });
   repository.transitionResearchRun({
     runId: 'run-1',
@@ -221,12 +230,25 @@ test('a waiting Checkpoint can be continued with a recorded decision', (t) => {
   repository.transitionResearchRun({
     runId: 'checkpoint-run',
     status: 'waiting-checkpoint',
-    checkpoint: { id: 'checkpoint-1', type: 'user-requested' },
+    checkpoint: {
+      id: 'checkpoint-1',
+      type: 'user-requested',
+      trigger: 'The user requested a durable Research Run Checkpoint.',
+      risk: 'Continuing may repeat work that is not yet complete.',
+      options: ['Continue Research Run', 'Cancel Research Run'],
+      recommendation: 'Continue from the last recorded step.',
+      estimatedTimeCost: 'One continuation turn.',
+      requestedAt: '2026-11-17T01:00:00.000Z',
+    },
   });
 
   const continued = createRun(repository, {
     runId: 'after-checkpoint',
     continuationOfRunId: 'checkpoint-run',
+    checkpointDecision: {
+      decision: 'continued',
+      rationale: 'The partial analysis is reliable enough to continue.',
+    },
     createdAt: '2026-11-17T02:00:00.000Z',
   });
   const prior = repository.getResearchRun('checkpoint-run');
@@ -236,5 +258,42 @@ test('a waiting Checkpoint can be continued with a recorded decision', (t) => {
   assert.equal(prior.resolution, 'continued');
   assert.equal(prior.continuedByRunId, 'after-checkpoint');
   assert.equal(prior.checkpoint.decision, 'continued');
-  assert.match(prior.checkpoint.rationale, /user/i);
+  assert.equal(prior.checkpoint.rationale, 'The partial analysis is reliable enough to continue.');
+});
+
+test('cancelling a waiting Checkpoint records its decision and rationale', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  createRun(repository, { runId: 'cancel-checkpoint-run' });
+  repository.transitionResearchRun({ runId: 'cancel-checkpoint-run', status: 'running' });
+  repository.transitionResearchRun({
+    runId: 'cancel-checkpoint-run',
+    status: 'waiting-checkpoint',
+    checkpoint: {
+      id: 'checkpoint-cancel',
+      type: 'user-requested',
+      trigger: 'The user requested a durable Research Run Checkpoint.',
+      risk: 'Continuing may repeat work that is not yet complete.',
+      options: ['Continue Research Run', 'Cancel Research Run'],
+      recommendation: 'Continue from the last recorded step.',
+      estimatedTimeCost: 'One continuation turn.',
+      requestedAt: '2026-11-17T01:00:00.000Z',
+    },
+  });
+
+  const cancelled = repository.resolvePendingResearchRun({
+    runId: 'cancel-checkpoint-run',
+    resolution: 'cancelled',
+    rationale: 'The current direction is no longer useful.',
+    resolvedAt: '2026-11-17T02:00:00.000Z',
+  });
+
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.checkpoint.decision, 'cancelled');
+  assert.equal(cancelled.checkpoint.rationale, 'The current direction is no longer useful.');
 });

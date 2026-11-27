@@ -11,7 +11,6 @@ import { fileURLToPath } from 'node:url';
 import { createDaemonManager } from './runtime.js';
 import { openProductRepository } from './product-repository.js';
 import { createAppLifecycle } from './app-lifecycle.js';
-import { cancelRunManifest, checkpointRunManifest, failRunManifest, recoverRunManifest } from './run-recovery.js';
 import { captureSecretFromUser } from './native-secret-input.js';
 import { createImportAuthorizer } from './import-authorizer.js';
 import { resolveWorkspaceEntry } from './workspace-paths.js';
@@ -19,13 +18,11 @@ import { removeManagedProjectWorkspace } from './project-workspace.js';
 import { isWithin, pathKey } from './path-boundary.js';
 import { createConfigStore } from './config-store.js';
 import { createResearchProjectLifecycle } from './research-project-lifecycle.js';
-import { persistResearchRunRuntimeEvent } from './research-run-events.js';
+import { createResearchRunLifecycle } from './research-run-lifecycle.js';
 import { researchCharterContentString, researchCharterFieldsEqual } from '../app/research-charter.js';
 import { evaluateResearchRunPolicy } from '../app/research-run-policy.js';
 import {
   createRunAuditMetadata,
-  isRunAwaitingResolution,
-  isUnfinishedResearchRun,
   resolveModelRouting,
 } from '../app/research-run.js';
 import { fetchSourceContent, ingestReference, ingestSourceFiles } from './source-ingestion.js';
@@ -41,6 +38,7 @@ let cachedHarnessStatus = null;
 let runtimeManager = null;
 let productRepository = null;
 let researchProjectLifecycle = null;
+let researchRunLifecycle = null;
 let tray = null;
 const importAuthorizer = createImportAuthorizer();
 const projectWorkspaceAuthorizer = createImportAuthorizer();
@@ -93,7 +91,6 @@ function publicConfig(config, harness) {
   return {
     baseUrl: config.baseUrl || '',
     model: config.model || DEFAULT_MODEL,
-    provider: resolveModelRouting(config).provider,
     maxTokens: Number(config.maxTokens) || DEFAULT_MAX_TOKENS,
     workspace: productRepository?.getActiveResearchWorkspacePath() || '',
     apiKeyPresent: Boolean(sessionApiKey),
@@ -916,7 +913,7 @@ async function runAgent(payload, sender) {
   };
   const runConfig = await getConfigStore().read().catch(() => ({}));
   const modelRouting = resolveModelRouting(runConfig, payload?.mode || 'auto');
-  productRepository.createResearchRun({
+  await researchRunLifecycle.createRun({
     runId: payload?.runId,
     conversationId: payload?.conversationId,
     manifestPath: null,
@@ -927,78 +924,16 @@ async function runAgent(payload, sender) {
       projectContext: enrichedPayload.projectContext,
     }),
     continuationOfRunId: payload?.continuationOfRunId || null,
+    checkpointDecision: payload?.checkpointDecision || null,
   });
   try {
     const result = await runtimeManager.run(enrichedPayload, sender, researchWorkspace);
-    if (productRepository.getResearchRun(payload.runId)?.status === 'queued') {
-      productRepository.transitionResearchRun({ runId: payload.runId, status: 'running' });
-    }
+    researchRunLifecycle.markRunning(payload.runId);
     return result;
   } catch (error) {
-    try {
-      productRepository.transitionResearchRun({
-        runId: payload.runId,
-        status: 'failed',
-        error: error.message || 'Unable to start the Research Run.',
-      });
-    } catch {
-      // Preserve the original startup error.
-    }
+    researchRunLifecycle.markFailed(payload.runId, error);
     throw error;
   }
-}
-
-async function cancelAgent(runId) {
-  if (!runtimeManager) return { cancelled: false };
-  const result = await runtimeManager.cancel(runId);
-  const run = productRepository?.getResearchRun(runId);
-  if (run) {
-    const workspace = productRepository.getActiveResearchWorkspacePath();
-    if (workspace) {
-      await cancelRunManifest({
-        workspace,
-        conversationId: run.conversationId,
-        runId,
-        reason: 'Research Run cancelled by the user.',
-      }).catch((error) => {
-        if (error?.code !== 'ENOENT') console.error('[science-agent] Run Manifest cancellation failed:', error);
-      });
-    }
-    if (isUnfinishedResearchRun(run.status)) {
-      productRepository.transitionResearchRun({ runId, status: 'cancelled', error: 'Cancelled by the user.' });
-    }
-  }
-  return result;
-}
-
-async function checkpointAgent(runId) {
-  if (!runtimeManager) return { checkpointed: false };
-  const result = await runtimeManager.checkpoint(runId);
-  if (!result.checkpointed) return result;
-  const run = productRepository?.getResearchRun(runId);
-  const workspace = productRepository?.getActiveResearchWorkspacePath();
-  if (run && workspace) {
-    await checkpointRunManifest({
-      workspace,
-      conversationId: run.conversationId,
-      runId,
-      checkpoint: {
-        id: `checkpoint-${runId}`,
-        type: 'user-requested',
-      },
-    });
-  }
-  return result;
-}
-
-function persistRuntimeRunEvent(event) {
-  if (!productRepository || !event?.runId) return;
-  void persistResearchRunRuntimeEvent({
-    event,
-    repository: productRepository,
-    workspace: productRepository.getActiveResearchWorkspacePath(),
-    failManifest: failRunManifest,
-  }).catch((error) => console.error('[science-agent] Research Run persistence failed:', error));
 }
 
 function installIpc() {
@@ -1221,34 +1156,20 @@ function installIpc() {
   ipcMain.handle('sources:accept-revision', async (_event, id) => acceptProjectSourceRevision(id));
   ipcMain.handle('sources:verify', async (_event, payload) => verifyProjectSource(payload));
   ipcMain.handle('agent:run', async (event, payload) => runAgent(payload, event.sender));
-  ipcMain.handle('agent:cancel', async (_event, runId) => cancelAgent(runId));
-  ipcMain.handle('agent:checkpoint', async (_event, runId) => checkpointAgent(runId));
-  ipcMain.handle('agent:approval', async (_event, payload) => {
-    if (!runtimeManager) return { forwarded: false };
-    return runtimeManager.approve(payload?.runId, payload?.requestId, payload?.outcome);
-  });
+  ipcMain.handle('agent:cancel', async (_event, runId) => researchRunLifecycle.cancelRun(runId));
+  ipcMain.handle('agent:checkpoint', async (_event, payload) => researchRunLifecycle.checkpointRun(payload));
+  ipcMain.handle('agent:checkpoint-decision', async (_event, payload) => researchRunLifecycle.resolveCheckpoint(payload));
   ipcMain.handle('research:recover-run', async (_event, payload) => {
     const workspace = normalizeWorkspace(payload?.workspace);
     const projectWorkspace = productRepository.getActiveResearchWorkspacePath();
     if (!projectWorkspace || pathKey(workspace) !== pathKey(projectWorkspace)) {
       throw new Error('只能从当前 Research Project 的 Research Workspace 恢复运行。');
     }
-    const recovered = await recoverRunManifest({
+    return researchRunLifecycle.recoverRun({
       workspace,
       conversationId: payload?.conversationId,
       runId: payload?.runId,
     });
-    const existing = productRepository.getResearchRun(payload?.runId);
-    if (existing) {
-      productRepository.transitionResearchRun({
-        runId: payload.runId,
-        status: recovered.manifest.status,
-        manifestPath: recovered.manifestPath,
-        usage: recovered.manifest.usage || null,
-        error: recovered.manifest.error || null,
-      });
-    }
-    return recovered;
   });
   ipcMain.handle('research:cancel-recovered-run', async (_event, payload) => {
     const workspace = normalizeWorkspace(payload?.workspace);
@@ -1256,30 +1177,12 @@ function installIpc() {
     if (!projectWorkspace || pathKey(workspace) !== pathKey(projectWorkspace)) {
       throw new Error('只能从当前 Research Project 的 Research Workspace 取消 Research Run。');
     }
-    const existing = productRepository.getResearchRun(payload?.runId);
-    let cancelled;
-    try {
-      cancelled = await cancelRunManifest({
-        workspace,
-        conversationId: payload?.conversationId,
-        runId: payload?.runId,
-        reason: 'User cancelled the pending Research Run.',
-      });
-    } catch (error) {
-      if (error?.code !== 'ENOENT' || !existing) throw error;
-      cancelled = {
-        manifest: { runId: payload.runId, status: 'cancelled', resolution: 'cancelled' },
-        manifestPath: null,
-        missingManifest: true,
-      };
-    }
-    if (isRunAwaitingResolution(existing?.status)) {
-      productRepository.resolvePendingResearchRun({
-        runId: payload.runId,
-        resolution: 'cancelled',
-      });
-    }
-    return cancelled;
+    return researchRunLifecycle.cancelPendingRun({
+      workspace,
+      conversationId: payload?.conversationId,
+      runId: payload?.runId,
+      rationale: payload?.rationale,
+    });
   });
   ipcMain.handle('app:runtime', async () => ({
     platform: process.platform,
@@ -1333,6 +1236,11 @@ if (!singleInstance) {
     }
     sessionApiKey = config ? await hydrateSecret(config) : '';
     productRepository = openProductRepository({ databasePath: productDatabasePath() });
+    researchRunLifecycle = createResearchRunLifecycle({
+      getRepository: () => productRepository,
+      getRuntime: () => runtimeManager,
+      getWorkspace: () => productRepository?.getActiveResearchWorkspacePath(),
+    });
     researchProjectLifecycle = createResearchProjectLifecycle({
       productRepository,
       configStore: getConfigStore(),
@@ -1352,7 +1260,7 @@ if (!singleInstance) {
       pythonExecutable,
       readConfigFile: () => getConfigStore().read(),
       defaultMaxTokens: DEFAULT_MAX_TOKENS,
-      onRunEvent: persistRuntimeRunEvent,
+      onRunEvent: (event) => researchRunLifecycle.persistRuntimeEvent(event),
     });
     installIpc();
     createWindow();

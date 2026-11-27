@@ -18,7 +18,19 @@ BRIDGE = ROOT / "science_agent" / "bridge.py"
 PATCH = ROOT / "science_agent" / "harness.patch.yml"
 
 from science_agent.research_runtime import verified_claim_records
-from science_agent.bridge import ApprovalGate, answer_approval_request, summarise_notification
+from science_agent.bridge import CheckpointGate, answer_checkpoint_request, summarise_notification
+
+
+TOOL_CHECKPOINT = {
+    "id": "checkpoint-tool-call-1",
+    "type": "tool-authorization",
+    "trigger": "The Science Agent requests file_write.",
+    "risk": "The operation may overwrite an existing artifact.",
+    "options": ["Allow once", "Reject"],
+    "recommendation": "Allow once only if the target path is expected.",
+    "estimatedTimeCost": "One tool operation; model usage continues.",
+    "requestedAt": "2026-11-28T01:00:00.000Z",
+}
 
 
 class BridgeSmokeTests(unittest.TestCase):
@@ -109,7 +121,6 @@ class BridgeSmokeTests(unittest.TestCase):
                     "model": "route-model",
                     "mode": "literature",
                 },
-                "replayGuard": {"blockedTools": ["file_write"], "receipts": []},
                 "stageKey": "evidence",
                 "activeSources": [{
                     "id": "source-1",
@@ -195,7 +206,7 @@ class BridgeSmokeTests(unittest.TestCase):
                 "provider": "local-provider",
                 "profile": "custom-profile",
                 "model": "smoke-model",
-                "approvalRequests": True,
+                "approvalRequests": False,
             })
             manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "completed")
@@ -294,8 +305,8 @@ class BridgeSmokeTests(unittest.TestCase):
 
 
 class BridgePromptEvidenceTests(unittest.TestCase):
-    def test_bridge_waits_for_user_approval_before_allowing_a_new_side_effect(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="scientia-approval-") as temporary:
+    def test_bridge_persists_and_waits_for_a_checkpoint_before_a_new_side_effect(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="scientia-checkpoint-") as temporary:
             root = Path(temporary)
             workspace = root / "workspace"
             home = root / "dsh-home"
@@ -310,9 +321,9 @@ class BridgePromptEvidenceTests(unittest.TestCase):
                 from types import SimpleNamespace
 
                 class Result:
-                    session_id = "approval-session"
+                    session_id = "checkpoint-session"
                     finish_reason = "completed"
-                    final_response = "The approved side effect completed."
+                    final_response = "The checked side effect completed."
 
                 class Client:
                     def __init__(self):
@@ -322,7 +333,7 @@ class BridgePromptEvidenceTests(unittest.TestCase):
 
                     def next_request(self):
                         if self.requests:
-                            raise RuntimeError("no more approval requests")
+                            raise RuntimeError("no more checkpoint requests")
                         self.requests += 1
                         return SimpleNamespace(
                             id="approval-1",
@@ -352,21 +363,22 @@ class BridgePromptEvidenceTests(unittest.TestCase):
                     def run(self, prompt, session_id=None, on_notification=None):
                         if not self.client.answered.wait(10):
                             raise RuntimeError("approval decision was not received")
-                        (self.cwd / ".science" / "approval-result.json").write_text(
+                        (self.cwd / ".science" / "checkpoint-result.json").write_text(
                             json.dumps(self.client.response),
                             encoding="utf-8",
                         )
                         return Result()
             """), encoding="utf-8")
             request = {
-                "runId": "run-approval",
-                "conversationId": "conversation-approval",
+                "runId": "run-checkpoint",
+                "conversationId": "conversation-checkpoint",
                 "prompt": "Write the requested report.",
                 "workspace": str(workspace),
                 "dshHome": str(home),
                 "patchPath": str(PATCH),
                 "maxTokens": 4096,
                 "modelRouting": {"provider": "local-provider", "model": "local-model", "mode": "auto"},
+                "replayGuard": {"ledgerStatus": "uncertain", "receipts": []},
             }
             env = dict(os.environ)
             env["PYTHONPATH"] = str(fake_package) + os.pathsep + env.get("PYTHONPATH", "")
@@ -397,18 +409,19 @@ class BridgePromptEvidenceTests(unittest.TestCase):
             process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
             process.stdin.flush()
 
-            approval = None
+            checkpoint_event = None
             result = None
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and result is None:
                 message = messages.get(timeout=max(0.1, deadline - time.monotonic()))
-                if message.get("type") == "approval":
-                    approval = message
+                if message.get("type") == "checkpoint":
+                    checkpoint_event = message
                     process.stdin.write(json.dumps({
-                        "type": "approval-response",
+                        "type": "checkpoint-decision",
                         "runId": request["runId"],
-                        "requestId": message["requestId"],
-                        "outcome": "allowed-once",
+                        "checkpointId": message["checkpoint"]["id"],
+                        "decision": "allowed-once",
+                        "rationale": "The output path is the intended report.",
                     }) + "\n")
                     process.stdin.flush()
                 elif message.get("type") == "result":
@@ -421,40 +434,40 @@ class BridgePromptEvidenceTests(unittest.TestCase):
                 process.stdout.close()
             if process.stderr is not None:
                 process.stderr.close()
-            self.assertIsNotNone(approval)
+            self.assertIsNotNone(checkpoint_event)
             self.assertIsNotNone(result)
-            response = json.loads((workspace / ".science" / "approval-result.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                checkpoint_event["checkpoint"]["trigger"],
+                "The Science Agent requests file_write: Write report.md",
+            )
+            response = json.loads((workspace / ".science" / "checkpoint-result.json").read_text(encoding="utf-8"))
             self.assertEqual(response, {"requestId": "approval-1", "outcome": "allowed-once"})
+            manifest = json.loads(next((workspace / ".science" / "runs").rglob("manifest.json")).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["checkpoint"]["decision"], "allowed-once")
+            self.assertEqual(manifest["checkpoint"]["rationale"], "The output path is the intended report.")
 
-    def test_approval_gate_emits_the_request_and_waits_for_the_user_decision(self) -> None:
+    def test_checkpoint_gate_emits_the_request_and_waits_for_the_user_decision(self) -> None:
         emitted = []
 
         def emit_request(payload):
             emitted.append(payload)
-            gate.resolve(payload["requestId"], "allowed-once")
+            gate.resolve(payload["checkpoint"]["id"], "allowed-once", "The output path is expected.")
 
-        gate = ApprovalGate(emit_request)
-        outcome = gate.request("run-1", {
-            "requestId": "approval-3",
-            "toolName": "file_write",
-            "callId": "call-3",
-            "reason": "Write report.md",
-        })
+        gate = CheckpointGate(emit_request)
+        outcome = gate.request("run-1", TOOL_CHECKPOINT)
 
-        self.assertEqual(outcome, "allowed-once")
+        self.assertEqual(outcome, {"decision": "allowed-once", "rationale": "The output path is expected."})
         self.assertEqual(emitted, [{
-            "type": "approval",
+            "type": "checkpoint",
             "runId": "run-1",
-            "requestId": "approval-3",
-            "toolName": "file_write",
-            "callId": "call-3",
-            "reason": "Write report.md",
-            "message": "Research Run requests approval for file_write.",
+            "live": True,
+            "checkpoint": TOOL_CHECKPOINT,
+            "message": "Research Run is waiting for a durable Checkpoint.",
         }])
 
-    def test_replayed_approval_request_is_rejected_before_asking_the_user(self) -> None:
+    def test_replayed_checkpoint_request_is_rejected_before_asking_the_user(self) -> None:
         responses = []
-        asked = []
+        persisted = []
 
         class Client:
             def respond(self, request_id, result):
@@ -466,19 +479,20 @@ class BridgePromptEvidenceTests(unittest.TestCase):
             payload={"toolName": "file_write", "callId": "call-1"},
         )
 
-        outcome = answer_approval_request(
+        outcome = answer_checkpoint_request(
             Client(),
             {"receipts": [{"toolName": "file_write", "callId": "call-1", "status": "started"}]},
             incoming,
             lambda _message: None,
-            lambda _request: asked.append("asked") or "allowed-once",
+            lambda request, forced_decision=None: persisted.append((request, forced_decision)) or "allowed-once",
         )
 
         self.assertEqual(outcome, "rejected")
         self.assertEqual(responses, [("approval-1", {"outcome": "rejected"})])
-        self.assertEqual(asked, [])
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(persisted[0][1], "rejected")
 
-    def test_new_approval_request_is_decided_by_the_user(self) -> None:
+    def test_new_checkpoint_request_is_decided_by_the_user(self) -> None:
         responses = []
 
         class Client:
@@ -491,16 +505,43 @@ class BridgePromptEvidenceTests(unittest.TestCase):
             payload={"toolName": "file_write", "callId": "call-2", "reason": "Write report.md"},
         )
 
-        outcome = answer_approval_request(
+        outcome = answer_checkpoint_request(
             Client(),
             {"receipts": [{"toolName": "file_write", "callId": "call-1", "status": "started"}]},
             incoming,
             lambda _message: None,
-            lambda request: "allowed-once" if request["callId"] == "call-2" else "rejected",
+            lambda request, forced_decision=None: "allowed-once" if request["callId"] == "call-2" else "rejected",
         )
 
         self.assertEqual(outcome, "allowed-once")
         self.assertEqual(responses, [("approval-2", {"outcome": "allowed-once"})])
+
+    def test_checkpoint_persistence_failure_rejects_the_tool(self) -> None:
+        responses = []
+
+        class Client:
+            def respond(self, request_id, result):
+                responses.append((request_id, result))
+
+        incoming = SimpleNamespace(
+            id="approval-3",
+            method="approval/request",
+            payload={"toolName": "file_write", "callId": "call-3"},
+        )
+
+        def fail(_request, _forced_decision=None):
+            raise OSError("manifest is not writable")
+
+        outcome = answer_checkpoint_request(
+            Client(),
+            {},
+            incoming,
+            lambda _message: None,
+            fail,
+        )
+
+        self.assertEqual(outcome, "rejected")
+        self.assertEqual(responses, [("approval-3", {"outcome": "rejected"})])
 
     def test_tool_notifications_retain_call_identity_for_side_effect_receipts(self) -> None:
         notification = SimpleNamespace(

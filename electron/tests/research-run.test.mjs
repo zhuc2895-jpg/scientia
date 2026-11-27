@@ -118,6 +118,10 @@ test('runtime events map to one lifecycle transition contract', () => {
     status: 'waiting-checkpoint',
     patch: { checkpoint: { id: 'cp-1' } },
   });
+  assert.deepEqual(runtimeEventTransition({ type: 'checkpoint-resolved', checkpoint: { id: 'cp-1', decision: 'allowed-once' } }), {
+    status: 'running',
+    patch: { checkpoint: { id: 'cp-1', decision: 'allowed-once' } },
+  });
   assert.deepEqual(runtimeEventTransition({ type: 'timeout', message: 'timed out' }), {
     status: 'failed',
     patch: { error: 'timed out' },

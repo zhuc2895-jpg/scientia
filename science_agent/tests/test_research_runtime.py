@@ -12,8 +12,10 @@ from science_agent.research_runtime import (
     extract_research_charter,
     finalize_research_run,
     prepare_research_run,
+    record_research_run_checkpoint,
     record_research_run_progress,
-    approval_outcome_for_tool,
+    resolve_research_run_checkpoint,
+    checkpoint_replay_status,
     side_effect_receipt,
 )
 
@@ -787,6 +789,43 @@ class ResearchRuntimeTests(unittest.TestCase):
                 "tool/result · literature_search",
             ])
 
+    def test_research_run_checkpoint_is_durable_before_and_after_the_user_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            context = prepare_research_run(
+                workspace,
+                conversation_id="conversation-checkpoint",
+                run_id="run-checkpoint",
+                prompt="Pause at a durable Checkpoint.",
+                model="deepseek-v4-flash",
+            )
+            checkpoint = {
+                "id": "checkpoint-1",
+                "type": "tool-authorization",
+                "trigger": "The Science Agent requests file_write.",
+                "risk": "The operation may overwrite an existing artifact.",
+                "options": ["Allow once", "Reject"],
+                "recommendation": "Allow once only if the target path is expected.",
+                "estimatedTimeCost": "One tool operation; model usage continues.",
+                "requestedAt": "2026-11-28T01:00:00.000Z",
+            }
+
+            pending = record_research_run_checkpoint(workspace, run_context=context, checkpoint=checkpoint)
+            self.assertEqual(pending["status"], "waiting-checkpoint")
+            self.assertEqual(pending["checkpoint"], checkpoint)
+
+            resolved = resolve_research_run_checkpoint(
+                workspace,
+                run_context=context,
+                checkpoint=checkpoint,
+                decision="allowed-once",
+                rationale="The output path is the intended report.",
+                decided_at="2026-11-28T01:02:00.000Z",
+            )
+            self.assertEqual(resolved["status"], "running")
+            self.assertEqual(resolved["checkpoint"]["decision"], "allowed-once")
+            self.assertEqual(resolved["checkpoint"]["rationale"], "The output path is the intended report.")
+
     def test_manifest_uses_the_supplied_model_route_instead_of_a_hard_coded_provider(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)
@@ -890,11 +929,11 @@ class ResearchRuntimeTests(unittest.TestCase):
                 "status": "started",
             }],
         }
-        self.assertEqual(approval_outcome_for_tool(guard, "file_write", "call-1"), "rejected")
-        self.assertEqual(approval_outcome_for_tool(guard, "file_write", "call-2"), "request-user")
-        self.assertEqual(approval_outcome_for_tool(guard, "different_tool", "call-1"), "rejected")
-        self.assertEqual(approval_outcome_for_tool(guard, "file_write"), "rejected")
-        self.assertEqual(approval_outcome_for_tool({}, "file_write", "call-3"), "request-user")
+        self.assertEqual(checkpoint_replay_status(guard, "file_write", "call-1"), "rejected")
+        self.assertEqual(checkpoint_replay_status(guard, "file_write", "call-2"), "request-user")
+        self.assertEqual(checkpoint_replay_status(guard, "different_tool", "call-1"), "rejected")
+        self.assertEqual(checkpoint_replay_status(guard, "file_write"), "rejected")
+        self.assertEqual(checkpoint_replay_status({}, "file_write", "call-3"), "request-user")
 
 
 if __name__ == "__main__":

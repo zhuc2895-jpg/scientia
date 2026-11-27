@@ -16,7 +16,7 @@ function run(label, command, args) {
   console.log(`OK   ${label}`);
 }
 
-for (const file of ['app/app.js', 'app/checkpoint-presentation.js', 'app/conversation-state.js', 'app/research-charter.js', 'app/research-run-policy.js', 'app/research-run.js', 'app/research-stages.js', 'app/source-library.js', 'electron/app-lifecycle.js', 'electron/config-store.js', 'electron/import-authorizer.js', 'electron/main.js', 'electron/native-secret-input.js', 'electron/path-boundary.js', 'electron/product-repository.js', 'electron/research-project-lifecycle.js', 'electron/project-workspace.js', 'electron/research-run-events.js', 'electron/source-ingestion.js', 'electron/source-revision.js', 'electron/source-verification.js', 'electron/run-recovery.js', 'electron/runtime.js', 'electron/workspace-paths.js', 'electron/preload.cjs']) {
+for (const file of ['app/app.js', 'app/checkpoint-presentation.js', 'app/conversation-state.js', 'app/research-charter.js', 'app/research-run-checkpoint.js', 'app/research-run-policy.js', 'app/research-run.js', 'app/research-stages.js', 'app/source-library.js', 'electron/app-lifecycle.js', 'electron/config-store.js', 'electron/import-authorizer.js', 'electron/main.js', 'electron/native-secret-input.js', 'electron/path-boundary.js', 'electron/product-repository.js', 'electron/research-project-lifecycle.js', 'electron/project-workspace.js', 'electron/research-run-events.js', 'electron/research-run-lifecycle.js', 'electron/run-manifest-ref.js', 'electron/source-ingestion.js', 'electron/source-revision.js', 'electron/source-verification.js', 'electron/run-recovery.js', 'electron/runtime.js', 'electron/workspace-paths.js', 'electron/preload.cjs']) {
   run(`syntax ${file}`, process.execPath, ['--check', file]);
 }
 run('Application state tests', process.execPath, [
@@ -31,8 +31,11 @@ run('Application state tests', process.execPath, [
   'electron/tests/research-charter.test.mjs',
   'electron/tests/research-run-policy.test.mjs',
   'electron/tests/research-run.test.mjs',
+  'electron/tests/research-run-checkpoint.test.mjs',
   'electron/tests/research-run-repository.test.mjs',
   'electron/tests/research-run-events.test.mjs',
+  'electron/tests/research-run-lifecycle.test.mjs',
+  'electron/tests/run-manifest-ref.test.mjs',
   'electron/tests/research-project-lifecycle.test.mjs',
   'electron/tests/research-stages.test.mjs',
   'electron/tests/source-ingestion.test.mjs',
@@ -43,6 +46,6 @@ run('Application state tests', process.execPath, [
   'electron/tests/run-recovery.test.mjs',
   'electron/tests/workspace-paths.test.mjs',
 ]);
-run('Python compile', python, ['-m', 'py_compile', 'science_agent/bridge.py', 'science_agent/daemon.py', 'science_agent/research_runtime.py', 'science_agent/citation_audit.py']);
+run('Python compile', python, ['-m', 'py_compile', 'science_agent/bridge.py', 'science_agent/checkpoint_contract.py', 'science_agent/daemon.py', 'science_agent/research_runtime.py', 'science_agent/citation_audit.py']);
 run('Python unit tests', python, ['-m', 'unittest', 'discover', '-s', 'science_agent/tests', '-v']);
 run('Harness research profile', python, ['scripts/profile_check.py']);

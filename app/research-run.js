@@ -1,3 +1,5 @@
+import { createResearchRunCheckpoint } from './research-run-checkpoint.js';
+
 export const RESEARCH_RUN_STATUSES = Object.freeze([
   'queued',
   'running',
@@ -133,6 +135,12 @@ export function runtimeEventTransition(event) {
       }),
     };
   }
+  if (event.type === 'checkpoint-resolved') {
+    return {
+      status: 'running',
+      patch: compactPatch({ checkpoint: event.checkpoint }),
+    };
+  }
   const statusByEvent = {
     result: 'completed',
     cancelled: 'cancelled',
@@ -217,7 +225,7 @@ export function transitionResearchRun(run, nextStatus, {
   };
   if (manifestPath !== undefined) next.manifestPath = manifestPath;
   if (lastStep !== undefined) next.lastStep = lastStep;
-  if (checkpoint !== undefined) next.checkpoint = checkpoint;
+  if (checkpoint !== undefined) next.checkpoint = createResearchRunCheckpoint(checkpoint);
   if (usage !== undefined) next.usage = usage;
   if (auditMetadata !== undefined) {
     Object.assign(next, mergeRunAuditMetadata(run, auditMetadata));

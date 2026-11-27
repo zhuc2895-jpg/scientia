@@ -1,14 +1,15 @@
 import fs from 'node:fs/promises';
-import path from 'node:path';
 
 import { isTerminalResearchRun, requiresRestartRecovery } from '../app/research-run.js';
-
-function safeIdentifier(value, label) {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) {
-    throw new Error(`${label}无效。`);
-  }
-  return value;
-}
+import {
+  createResearchRunCheckpoint,
+  resolveResearchRunCheckpoint,
+} from '../app/research-run-checkpoint.js';
+import {
+  createRunManifestRef,
+  runManifestAbsolutePath,
+  runManifestRelativePath,
+} from './run-manifest-ref.js';
 
 function budgetUseOrUnknown(manifest) {
   return manifest.budgetUse || {
@@ -18,34 +19,25 @@ function budgetUseOrUnknown(manifest) {
   };
 }
 
-export async function readRunManifest({ workspace, conversationId, runId }) {
-  if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) throw new Error('研究工作区无效。');
-  const safeConversationId = safeIdentifier(conversationId, '会话 ID');
-  const safeRunId = safeIdentifier(runId, '运行 ID');
-  const relativePath = path.posix.join('.science', 'runs', safeConversationId, safeRunId, 'manifest.json');
-  const manifestPath = path.join(workspace, ...relativePath.split('/'));
+export async function readRunManifest(ref) {
+  const current = createRunManifestRef(ref);
+  const relativePath = runManifestRelativePath(current);
+  const manifestPath = runManifestAbsolutePath(current);
   const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
-  if (manifest.runId !== safeRunId || manifest.conversationId !== safeConversationId) {
+  if (manifest.runId !== current.runId || manifest.conversationId !== current.conversationId) {
     throw new Error('Run Manifest 与当前会话或运行不匹配。');
   }
   return { manifest, manifestPath: relativePath };
 }
 
-export async function writeRunManifest({
-  workspace,
-  conversationId,
-  runId,
-  manifest,
-}) {
-  if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) throw new Error('研究工作区无效。');
-  const safeConversationId = safeIdentifier(conversationId, '会话 ID');
-  const safeRunId = safeIdentifier(runId, '运行 ID');
+export async function writeRunManifest(ref, manifest) {
+  const current = createRunManifestRef(ref);
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('Run Manifest 无效。');
-  if (manifest.runId !== safeRunId || manifest.conversationId !== safeConversationId) {
+  if (manifest.runId !== current.runId || manifest.conversationId !== current.conversationId) {
     throw new Error('Run Manifest 与当前会话或运行不匹配。');
   }
-  const relativePath = path.posix.join('.science', 'runs', safeConversationId, safeRunId, 'manifest.json');
-  const manifestPath = path.join(workspace, ...relativePath.split('/'));
+  const relativePath = runManifestRelativePath(current);
+  const manifestPath = runManifestAbsolutePath(current);
   const temporaryPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
   await fs.writeFile(temporaryPath, JSON.stringify(manifest, null, 2), 'utf8');
   try {
@@ -56,16 +48,13 @@ export async function writeRunManifest({
   return { manifest, manifestPath: relativePath };
 }
 
-async function transitionRunManifest({
-  workspace,
-  conversationId,
-  runId,
+async function transitionRunManifest(ref, {
   status,
   at,
   shouldTransition = () => true,
   patch = () => ({}),
 }) {
-  const current = await readRunManifest({ workspace, conversationId, runId });
+  const current = await readRunManifest(ref);
   if (!shouldTransition(current.manifest.status)) return current;
   const manifest = {
     ...current.manifest,
@@ -78,19 +67,13 @@ async function transitionRunManifest({
       { status, at },
     ],
   };
-  return writeRunManifest({ workspace, conversationId, runId, manifest });
+  return writeRunManifest(ref, manifest);
 }
 
-export async function recoverRunManifest({
-  workspace,
-  conversationId,
-  runId,
+export async function recoverRunManifest(ref, {
   recoveredAt = new Date().toISOString(),
 }) {
-  return transitionRunManifest({
-    workspace,
-    conversationId,
-    runId,
+  return transitionRunManifest(ref, {
     status: 'interrupted',
     at: recoveredAt,
     shouldTransition: requiresRestartRecovery,
@@ -102,21 +85,23 @@ export async function recoverRunManifest({
   });
 }
 
-export async function cancelRunManifest({
-  workspace,
-  conversationId,
-  runId,
+export async function cancelRunManifest(ref, {
   cancelledAt = new Date().toISOString(),
   reason = 'User cancelled the interrupted Research Run.',
+  rationale = reason,
 }) {
-  return transitionRunManifest({
-    workspace,
-    conversationId,
-    runId,
+  return transitionRunManifest(ref, {
     status: 'cancelled',
     at: cancelledAt,
     shouldTransition: (status) => !isTerminalResearchRun(status),
     patch: (manifest) => ({
+      checkpoint: manifest.checkpoint
+        ? resolveResearchRunCheckpoint(manifest.checkpoint, {
+            decision: 'cancelled',
+            rationale,
+            decidedAt: cancelledAt,
+          })
+        : manifest.checkpoint,
       finishedAt: cancelledAt,
       resolution: 'cancelled',
       error: manifest.error || reason,
@@ -125,35 +110,24 @@ export async function cancelRunManifest({
   });
 }
 
-export async function checkpointRunManifest({
-  workspace,
-  conversationId,
-  runId,
+export async function checkpointRunManifest(ref, {
   checkpoint,
   checkpointedAt = new Date().toISOString(),
 }) {
-  return transitionRunManifest({
-    workspace,
-    conversationId,
-    runId,
+  const normalizedCheckpoint = createResearchRunCheckpoint(checkpoint);
+  return transitionRunManifest(ref, {
     status: 'waiting-checkpoint',
     at: checkpointedAt,
     shouldTransition: (status) => !isTerminalResearchRun(status),
-    patch: () => ({ checkpoint, checkpointedAt, sideEffectLedgerStatus: 'uncertain' }),
+    patch: () => ({ checkpoint: normalizedCheckpoint, checkpointedAt, sideEffectLedgerStatus: 'uncertain' }),
   });
 }
 
-export async function failRunManifest({
-  workspace,
-  conversationId,
-  runId,
+export async function failRunManifest(ref, {
   failedAt = new Date().toISOString(),
   error = 'Research Run failed before finalization.',
 }) {
-  return transitionRunManifest({
-    workspace,
-    conversationId,
-    runId,
+  return transitionRunManifest(ref, {
     status: 'failed',
     at: failedAt,
     shouldTransition: (status) => !isTerminalResearchRun(status),

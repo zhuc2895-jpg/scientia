@@ -11,6 +11,7 @@ import {
   requiresRestartRecovery,
   transitionResearchRun as transitionResearchRunState,
 } from '../app/research-run.js';
+import { resolveResearchRunCheckpoint } from '../app/research-run-checkpoint.js';
 import {
   approveResearchCharter as approveCharterState,
   charterNeedsReapproval,
@@ -193,6 +194,15 @@ function researchRunProjection(run) {
     updatedAt: run.updatedAt,
     finishedAt: run.finishedAt || null,
   };
+}
+
+function continueCheckpointDecision(run, checkpointDecision, decidedAt) {
+  if (run?.status !== 'waiting-checkpoint' || !run.checkpoint) return run?.checkpoint ?? null;
+  return resolveResearchRunCheckpoint(run.checkpoint, {
+    decision: checkpointDecision?.decision || 'continued',
+    rationale: checkpointDecision?.rationale,
+    decidedAt,
+  });
 }
 
 function normalizeProjectId(value) {
@@ -1106,16 +1116,7 @@ export function openProductRepository({ databasePath }) {
     }
     const resolved = {
       ...prior,
-      ...(prior.status === 'waiting-checkpoint' && prior.checkpoint
-        ? {
-            checkpoint: {
-              ...prior.checkpoint,
-              decision: 'continued',
-              rationale: 'User chose to continue the Research Run from its durable Checkpoint.',
-              decidedAt: record.createdAt,
-            },
-          }
-        : {}),
+      checkpoint: continueCheckpointDecision(prior, value.checkpointDecision, record.createdAt),
       resolution: 'continued',
       continuedByRunId: record.runId,
       resolvedAt: record.createdAt,
@@ -1181,6 +1182,8 @@ export function openProductRepository({ databasePath }) {
   function resolvePendingResearchRun({
     runId,
     resolution,
+    checkpointDecision,
+    rationale,
     continuedByRunId = null,
     resolvedAt = new Date().toISOString(),
   } = {}) {
@@ -1195,14 +1198,7 @@ export function openProductRepository({ databasePath }) {
     if (resolution === 'continued') {
       if (!isRunAwaitingResolution(run.status)) throw new Error('只有待处理的 Research Run 才能继续。');
       if (typeof continuedByRunId !== 'string' || !continuedByRunId) throw new Error('继续运行 ID 无效。');
-      const checkpoint = run.status === 'waiting-checkpoint' && run.checkpoint
-        ? {
-            ...run.checkpoint,
-            decision: 'continued',
-            rationale: 'User chose to continue the Research Run from its durable Checkpoint.',
-            decidedAt: resolvedAt,
-          }
-        : run.checkpoint;
+      const checkpoint = continueCheckpointDecision(run, checkpointDecision, resolvedAt);
       return persistResearchRunRecord({
         ...run,
         checkpoint,
@@ -1213,7 +1209,14 @@ export function openProductRepository({ databasePath }) {
       }, project.id);
     }
     if (resolution !== 'cancelled') throw new Error('Research Run 处理方式无效。');
-    const cancelled = transitionResearchRunState(run, 'cancelled', {
+    const checkpoint = run.checkpoint
+      ? resolveResearchRunCheckpoint(run.checkpoint, {
+          decision: 'cancelled',
+          rationale,
+          decidedAt: resolvedAt,
+        })
+      : run.checkpoint;
+    const cancelled = transitionResearchRunState({ ...run, checkpoint }, 'cancelled', {
       at: resolvedAt,
       metadata: { resolution: 'cancelled' },
     });

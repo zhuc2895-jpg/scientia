@@ -4,7 +4,7 @@ const WINDOWS_SECRET_SCRIPT = `
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'SCIENTIA - Model Provider API Key'
+$form.Text = 'SCIENTIA - DeepSeek API Key'
 $form.Size = New-Object System.Drawing.Size(500, 190)
 $form.StartPosition = 'CenterScreen'
 $form.Topmost = $true

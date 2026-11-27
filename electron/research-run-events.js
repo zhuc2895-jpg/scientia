@@ -1,4 +1,5 @@
 import { runtimeEventTransition } from '../app/research-run.js';
+import { createRunManifestRef } from './run-manifest-ref.js';
 
 export async function persistResearchRunRuntimeEvent({
   event,
@@ -10,6 +11,7 @@ export async function persistResearchRunRuntimeEvent({
   if (!transition) return false;
   const current = repository.getResearchRun(event.runId);
   if (!current) return false;
+  if (event.type === 'interrupted' && current.status === 'waiting-checkpoint') return false;
 
   repository.transitionResearchRun({
     runId: event.runId,
@@ -18,12 +20,10 @@ export async function persistResearchRunRuntimeEvent({
   });
 
   if (event.type === 'timeout' && workspace) {
-    await failManifest({
-      workspace,
-      conversationId: current.conversationId,
-      runId: event.runId,
-      error: event.message || 'Research Run timed out.',
-    });
+    await failManifest(
+      createRunManifestRef({ workspace, conversationId: current.conversationId, runId: event.runId }),
+      { error: event.message || 'Research Run timed out.' },
+    );
   }
   return true;
 }

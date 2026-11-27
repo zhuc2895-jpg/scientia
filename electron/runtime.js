@@ -5,6 +5,7 @@ import path from 'node:path';
 import { BrowserWindow } from 'electron';
 
 import { requiresModelApiKey, resolveModelRouting } from '../app/research-run.js';
+import { createResearchRunCheckpoint } from '../app/research-run-checkpoint.js';
 
 const RESTART_DELAYS = [1000, 2000, 5000, 10000, 30000];
 
@@ -102,7 +103,9 @@ export function createDaemonManager({
       console.error(`[science-agent] ${message.message || ''}`);
       return;
     }
-    if (['result', 'checkpoint', 'error', 'cancelled'].includes(message.type)) {
+    const terminal = ['result', 'error', 'cancelled'].includes(message.type)
+      || (message.type === 'checkpoint' && message.live !== true);
+    if (terminal) {
       broadcast(message);
       if (message.runId) clearRun(message.runId);
       return;
@@ -321,16 +324,27 @@ export function createDaemonManager({
     return { cancelled: true };
   }
 
-  async function checkpoint(runId) {
+  async function checkpoint(payload) {
+    const runId = typeof payload?.runId === 'string' ? payload.runId : '';
     if (!child?.stdin?.writable || !runId) return { checkpointed: false };
-    child.stdin.write(`${JSON.stringify({ type: 'checkpoint', runId })}\n`);
+    const checkpoint = createResearchRunCheckpoint(payload?.checkpoint);
+    child.stdin.write(`${JSON.stringify({ type: 'checkpoint', runId, checkpoint })}\n`);
     return { checkpointed: true };
   }
 
-  async function approve(runId, requestId, outcome) {
-    if (!child?.stdin?.writable || !runId || !requestId) return { forwarded: false };
-    if (!['allowed-once', 'rejected', 'cancelled'].includes(outcome)) return { forwarded: false };
-    child.stdin.write(`${JSON.stringify({ type: 'approval-response', runId, requestId, outcome })}\n`);
+  async function resolveCheckpoint(payload) {
+    const runId = typeof payload?.runId === 'string' ? payload.runId : '';
+    const checkpointId = typeof payload?.checkpointId === 'string' ? payload.checkpointId : '';
+    if (!child?.stdin?.writable || !runId || !checkpointId) return { forwarded: false };
+    if (!['allowed-once', 'rejected', 'cancelled'].includes(payload?.decision)) return { forwarded: false };
+    if (typeof payload?.rationale !== 'string' || !payload.rationale.trim()) return { forwarded: false };
+    child.stdin.write(`${JSON.stringify({
+      type: 'checkpoint-decision',
+      runId,
+      checkpointId,
+      decision: payload.decision,
+      rationale: payload.rationale.trim(),
+    })}\n`);
     return { forwarded: true };
   }
 
@@ -344,19 +358,21 @@ export function createDaemonManager({
       return;
     }
     intentionalStop = true;
-    for (const runId of runSenders.keys()) {
-      onRunEvent({ type: 'interrupted', runId, message: 'Application stopped before the Research Run completed.' });
-    }
     const stopping = child;
     child = null;
     ready = false;
     try {
       if (stopping.stdin?.writable) stopping.stdin.write(`${JSON.stringify({ type: 'shutdown' })}\n`);
     } catch { /* noop */ }
-    const exited = new Promise((resolve) => stopping.once('exit', resolve));
-    const timeout = new Promise((resolve) => setTimeout(resolve, 4000));
-    await Promise.race([exited, timeout]);
-    terminateTree(stopping);
+    const exited = new Promise((resolve) => stopping.once('exit', () => resolve(true)));
+    const timeout = new Promise((resolve) => setTimeout(() => resolve(false), 4000));
+    const graceful = await Promise.race([exited, timeout]);
+    if (!graceful) {
+      for (const runId of runSenders.keys()) {
+        onRunEvent({ type: 'interrupted', runId, message: 'Application stopped before the Research Run completed.' });
+      }
+      terminateTree(stopping);
+    }
     for (const runId of [...runSenders.keys()]) clearRun(runId);
     setState({ state: forRestart ? 'starting' : 'stopped', activeRunId: null, pid: null });
   }
@@ -372,5 +388,5 @@ export function createDaemonManager({
     return { ...state };
   }
 
-  return { start, run, cancel, checkpoint, approve, stop, restart, getState };
+  return { start, run, cancel, checkpoint, resolveCheckpoint, stop, restart, getState };
 }

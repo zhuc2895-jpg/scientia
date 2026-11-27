@@ -482,7 +482,16 @@ test('a waiting Checkpoint manifest keeps the decision state after restart recon
       runId: 'run-waiting-manifest',
       conversationId: 'conversation-waiting-manifest',
       status: 'waiting-checkpoint',
-      checkpoint: { id: 'checkpoint-waiting', type: 'user-requested' },
+      checkpoint: {
+        id: 'checkpoint-waiting',
+        type: 'user-requested',
+        trigger: 'The user requested a durable Research Run Checkpoint.',
+        risk: 'Continuing may repeat work that is not yet complete.',
+        options: ['Continue Research Run', 'Cancel Research Run'],
+        recommendation: 'Continue from the last recorded step.',
+        estimatedTimeCost: 'One continuation turn.',
+        requestedAt: '2026-11-22T04:04:00.000Z',
+      },
     },
     manifestPath: conversation.activeRun.manifestPath,
     reconciledAt: '2026-11-22T04:05:00.000Z',
@@ -523,7 +532,16 @@ test('marking a live run as waiting for a Checkpoint keeps the same run identity
   };
 
   const waiting = markRunWaitingForCheckpoint(conversation, {
-    checkpoint: { id: 'checkpoint-1', type: 'user-requested' },
+    checkpoint: {
+      id: 'checkpoint-1',
+      type: 'user-requested',
+      trigger: 'The user requested a durable Research Run Checkpoint.',
+      risk: 'Continuing may repeat work that is not yet complete.',
+      options: ['Continue Research Run', 'Cancel Research Run'],
+      recommendation: 'Continue from the last recorded step.',
+      estimatedTimeCost: 'One continuation turn.',
+      requestedAt: '2026-11-22T05:59:00.000Z',
+    },
     manifestPath: '.science/runs/conversation-checkpoint/run-checkpoint/manifest.json',
     at: '2026-11-22T06:00:00.000Z',
   });
@@ -532,6 +550,74 @@ test('marking a live run as waiting for a Checkpoint keeps the same run identity
   assert.equal(waiting.activeRun.checkpoint.id, 'checkpoint-1');
   assert.equal(waiting.activeRun.manifestPath, '.science/runs/conversation-checkpoint/run-checkpoint/manifest.json');
   assert.equal(waiting.messages[0].status, 'waiting-checkpoint');
+  assert.throws(
+    () => markRunWaitingForCheckpoint(conversation, { checkpoint: { id: 'incomplete', type: 'user-requested' } }),
+    /trigger/,
+  );
+});
+
+test('continuing a waiting Checkpoint records the user choice and rationale', () => {
+  const conversation = {
+    id: 'conversation-checkpoint-continue',
+    messages: [{ id: 'assistant-checkpoint-continue', role: 'assistant', status: 'waiting-checkpoint', runId: 'run-checkpoint-continue' }],
+    activeRun: {
+      runId: 'run-checkpoint-continue',
+      assistantId: 'assistant-checkpoint-continue',
+      status: 'waiting-checkpoint',
+      checkpoint: {
+        id: 'checkpoint-continue',
+        type: 'user-requested',
+        trigger: 'The user requested a durable Research Run Checkpoint.',
+        risk: 'Continuing may repeat work that is not yet complete.',
+        options: ['Continue Research Run', 'Cancel Research Run'],
+        recommendation: 'Continue from the last recorded step.',
+        estimatedTimeCost: 'One continuation turn.',
+        requestedAt: '2026-11-22T06:00:00.000Z',
+      },
+    },
+  };
+
+  const archived = archiveRecoveredRunForContinuation(conversation, {
+    nextRunId: 'run-after-checkpoint',
+    continuedAt: '2026-11-22T06:10:00.000Z',
+    checkpointDecision: {
+      decision: 'continued',
+      rationale: 'The partial output is reliable enough to continue.',
+    },
+  });
+
+  assert.equal(archived.recoveredRuns[0].checkpoint.decision, 'continued');
+  assert.equal(archived.recoveredRuns[0].checkpoint.rationale, 'The partial output is reliable enough to continue.');
+});
+
+test('cancelling a waiting Checkpoint records the user choice and rationale', () => {
+  const conversation = {
+    id: 'conversation-checkpoint-cancel',
+    messages: [{ id: 'assistant-checkpoint-cancel', role: 'assistant', status: 'waiting-checkpoint', runId: 'run-checkpoint-cancel' }],
+    activeRun: {
+      runId: 'run-checkpoint-cancel',
+      assistantId: 'assistant-checkpoint-cancel',
+      status: 'waiting-checkpoint',
+      checkpoint: {
+        id: 'checkpoint-cancel',
+        type: 'user-requested',
+        trigger: 'The user requested a durable Research Run Checkpoint.',
+        risk: 'Continuing may repeat work that is not yet complete.',
+        options: ['Continue Research Run', 'Cancel Research Run'],
+        recommendation: 'Continue from the last recorded step.',
+        estimatedTimeCost: 'One continuation turn.',
+        requestedAt: '2026-11-22T06:00:00.000Z',
+      },
+    },
+  };
+
+  const cancelled = cancelRecoveredRun(conversation, {
+    cancelledAt: '2026-11-22T06:10:00.000Z',
+    rationale: 'The current direction is no longer useful.',
+  });
+
+  assert.equal(cancelled.recoveredRuns[0].checkpoint.decision, 'cancelled');
+  assert.equal(cancelled.recoveredRuns[0].checkpoint.rationale, 'The current direction is no longer useful.');
 });
 
 test('marking a queued run running is owned by conversation state', () => {

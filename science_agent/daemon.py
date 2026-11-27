@@ -19,6 +19,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from .checkpoint_contract import create_research_run_checkpoint
+except ImportError:
+    from checkpoint_contract import create_research_run_checkpoint
+
 ROOT = Path(__file__).resolve().parent
 BRIDGE = ROOT / "bridge.py"
 LOCK = threading.Lock()
@@ -183,7 +188,29 @@ def cancel_research_run(run_id: str | None = None) -> None:
         "runId": run_id or active.get("runId"),
         "message": "Research Run cancelled by the user.",
     })
-    if isinstance(process, subprocess.Popen):
+    if process is not None:
+        terminate_process_tree(process)
+    emit({"type": "status", "state": "idle", "activeRunId": None})
+
+
+def interrupt_research_run(run_id: str | None = None) -> None:
+    global ACTIVE
+    with LOCK:
+        active = ACTIVE
+        if active is None:
+            emit({"type": "status", "state": "idle", "activeRunId": None})
+            return
+        if run_id and active.get("runId") != run_id:
+            return
+        ACTIVE = None
+        process = active.get("process")
+
+    emit({
+        "type": "interrupted",
+        "runId": run_id or active.get("runId"),
+        "message": "The Research Run was interrupted by application shutdown.",
+    })
+    if process is not None:
         terminate_process_tree(process)
     emit({"type": "status", "state": "idle", "activeRunId": None})
 
@@ -201,22 +228,33 @@ def checkpoint_research_run(run_id: str | None = None, checkpoint: dict[str, Any
         process = active.get("process")
 
     effective_run_id = run_id or active.get("runId")
+    normalized_checkpoint = create_research_run_checkpoint(checkpoint or {
+        "id": f"checkpoint-{effective_run_id}",
+        "type": "user-requested",
+        "trigger": "The user requested a durable Research Run Checkpoint.",
+        "risk": "The Research Run will stop until the user chooses to continue or cancel it.",
+        "options": ["Continue Research Run", "Cancel Research Run"],
+        "recommendation": "Continue only after reviewing the latest recorded step and partial output.",
+        "estimatedTimeCost": "One continuation turn; model cost depends on remaining work.",
+    })
     emit({
         "type": "checkpoint",
         "runId": effective_run_id,
+        "live": False,
         "message": "Research Run is waiting for a durable Checkpoint.",
-        "checkpoint": checkpoint or {
-            "id": f"checkpoint-{effective_run_id}",
-            "type": "user-requested",
-            "requestedAt": time.time(),
-        },
+        "checkpoint": normalized_checkpoint,
     })
     if process is not None:
         terminate_process_tree(process)
     emit({"type": "status", "state": "idle", "activeRunId": None})
 
 
-def approve_research_run(run_id: str, request_id: str, outcome: str) -> None:
+def forward_checkpoint_decision(
+    run_id: str,
+    checkpoint_id: str,
+    decision: str,
+    rationale: str,
+) -> None:
     with LOCK:
         active = ACTIVE
         if active is None or active.get("runId") != run_id:
@@ -225,13 +263,14 @@ def approve_research_run(run_id: str, request_id: str, outcome: str) -> None:
         process = active.get("process")
     stdin = getattr(process, "stdin", None)
     if stdin is None or getattr(stdin, "closed", False) is True:
-        emit({"type": "error", "runId": run_id, "message": "The Research Run cannot receive approval decisions."})
+        emit({"type": "error", "runId": run_id, "message": "The Research Run cannot receive Checkpoint decisions."})
         return
     command = {
-        "type": "approval-response",
+        "type": "checkpoint-decision",
         "runId": run_id,
-        "requestId": request_id,
-        "outcome": outcome,
+        "checkpointId": checkpoint_id,
+        "decision": decision,
+        "rationale": rationale,
     }
     stdin.write(json.dumps(command, ensure_ascii=False) + "\n")
     stdin.flush()
@@ -253,11 +292,12 @@ def handle(command: dict[str, Any]) -> bool:
             command.get("runId"),
             checkpoint if isinstance(checkpoint, dict) else None,
         )
-    elif command_type == "approval-response":
-        approve_research_run(
+    elif command_type == "checkpoint-decision":
+        forward_checkpoint_decision(
             str(command.get("runId") or ""),
-            str(command.get("requestId") or ""),
-            str(command.get("outcome") or "rejected"),
+            str(command.get("checkpointId") or ""),
+            str(command.get("decision") or "rejected"),
+            str(command.get("rationale") or ""),
         )
     elif command_type == "status":
         with LOCK:
@@ -270,7 +310,7 @@ def handle(command: dict[str, Any]) -> bool:
     elif command_type == "ping":
         emit({"type": "pong", "time": time.time()})
     elif command_type == "shutdown":
-        cancel_research_run(None)
+        interrupt_research_run(None)
         STOPPING.set()
         return False
     else:
