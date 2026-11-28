@@ -1682,6 +1682,9 @@ export function openProductRepository({ databasePath }) {
           const source = sourceMatches[0];
           const contentHash = typeof entry.sourceContentHash === 'string' ? entry.sourceContentHash.trim() : '';
           assertEvidenceSource(source, contentHash);
+          const entryMetadata = entry.metadata && typeof entry.metadata === 'object' && !Array.isArray(entry.metadata)
+            ? entry.metadata
+            : {};
           appendEvidenceInternal(project, {
             ...entry,
             sourceId: source.id,
@@ -1691,6 +1694,7 @@ export function openProductRepository({ databasePath }) {
             runId: normalizedRunId,
             runEntryIndex: index,
             metadata: {
+              ...entryMetadata,
               importedFromRun: normalizedRunId,
               importedAt: timestamp,
             },

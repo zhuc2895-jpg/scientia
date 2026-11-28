@@ -2055,6 +2055,37 @@ test('run evidence import promotes only indexes verified by the main process', (
   assert.equal(result.state.evidenceSummary.unverified, 1);
 });
 
+test('run evidence import preserves actionable verification metadata', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  repository.registerSources({ sources: [sourceRecord()] });
+  repository.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  const reason = '短引文未出现在 locator 指向的来源内容中。';
+  const result = repository.importRunEvidence({
+    runId: 'run-metadata',
+    entries: [evidenceEntry({
+      claim: 'An unverified claim.',
+      source: 'doi:10.1000/trial',
+      quote: 'A mismatched quotation.',
+      sourceContentHash: 'a'.repeat(64),
+      metadata: { verificationError: reason },
+    })],
+  });
+
+  assert.equal(result.state.evidence[0].verificationState, 'unverified');
+  assert.equal(result.state.evidence[0].metadata.verificationError, reason);
+  assert.equal(result.state.evidence[0].metadata.importedFromRun, 'run-metadata');
+});
+
 test('direct evidence append also requires deterministic proof for verified status', (t) => {
   const { directory, databasePath } = temporaryDatabase();
   const repository = openTestRepository(databasePath);
