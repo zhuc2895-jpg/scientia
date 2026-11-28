@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -75,6 +75,38 @@ test('verified run evidence is read only from the matching completed manifest', 
     runId: 'missing-run',
     projectId: 'project-1',
   }), /Manifest/);
+});
+
+test('run evidence rejects a ledger symlink escaping the Research Workspace', async (t) => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-evidence-link-workspace-'));
+  const outside = mkdtempSync(path.join(os.tmpdir(), 'scientia-run-evidence-link-outside-'));
+  t.after(() => {
+    rmSync(workspace, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  const runDir = path.join(workspace, '.science', 'runs', 'conversation-1', 'run-1');
+  const evidenceDir = path.join(workspace, '.science', 'evidence');
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(evidenceDir, { recursive: true });
+  const outsideLedger = path.join(outside, 'ledger.jsonl');
+  writeFileSync(outsideLedger, '{"claim":"Outside evidence","source":"doi:10.1000/a"}\n');
+  try {
+    symlinkSync(outsideLedger, path.join(evidenceDir, 'conversation-1.jsonl'), 'file');
+  } catch (error) {
+    t.skip(`symlink unavailable: ${error.code}`);
+  }
+  writeFileSync(path.join(runDir, 'manifest.json'), JSON.stringify({
+    runId: 'run-1',
+    projectId: 'project-1',
+    status: 'completed',
+    evidencePath: '.science/evidence/conversation-1.jsonl',
+  }));
+
+  await assert.rejects(() => readVerifiedRunEvidence({
+    workspace,
+    runId: 'run-1',
+    projectId: 'project-1',
+  }), /Research Workspace|Evidence Ledger/);
 });
 
 test('run evidence import returns only entries appended by the current run', async (t) => {

@@ -2117,6 +2117,40 @@ test('direct evidence append also requires deterministic proof for verified stat
   assert.equal(repository.getEvidence(state.evidence[0].id).verificationState, 'unverified');
 });
 
+test('persisted evidence fails closed when Verification State is invalid', (t) => {
+  const { directory, databasePath } = temporaryDatabase();
+  const first = openTestRepository(databasePath);
+  first.registerSources({ sources: [sourceRecord()] });
+  first.setSourceVerification({
+    id: 'source-1',
+    verificationState: 'verified',
+    verification: sourceVerification(),
+  });
+  first.importRunEvidence({
+    runId: 'run-invalid-state',
+    entries: [evidenceEntry({
+      source: 'doi:10.1000/trial',
+      sourceContentHash: 'a'.repeat(64),
+    })],
+  });
+  first.close();
+
+  const database = new DatabaseSync(databasePath);
+  database.prepare("UPDATE evidence_records SET verification_state = 'invalid'").run();
+  database.close();
+
+  const repository = openTestRepository(databasePath);
+  t.after(() => {
+    repository.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const state = repository.loadState();
+
+  assert.equal(state.evidence[0].verificationState, 'unverified');
+  assert.equal(state.evidenceSummary.unverified, 1);
+  assert.equal(state.evidenceSummary.verified, 0);
+});
+
 test('run evidence import rejects ambiguous basename-only source references', (t) => {
   const { directory, databasePath } = temporaryDatabase();
   const repository = openTestRepository(databasePath);

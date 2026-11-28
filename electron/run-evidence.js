@@ -3,9 +3,9 @@ import path from 'node:path';
 
 import { evidenceSourceStatus } from '../app/evidence-ledger.js';
 import { sourceReferenceMatches } from '../app/source-library.js';
-import { isWithin } from './path-boundary.js';
 import { findRunManifestByRunId } from './run-recovery.js';
 import { verifySourceEvidence } from './source-verification.js';
+import { resolveWorkspaceEntry } from './workspace-paths.js';
 
 export function parseEvidenceLedger(value, limit = 10000) {
   const entries = [];
@@ -36,15 +36,12 @@ export async function readVerifiedRunEvidence({ workspace, runId, projectId }) {
   if (manifest.status !== 'completed') throw new Error('只有已完成的 Research Run 才能提交 Evidence Ledger。');
   const relative = typeof manifest.evidencePath === 'string' ? manifest.evidencePath.trim() : '';
   if (!relative || !relative.endsWith('.jsonl')) throw new Error('Run Manifest 的 Evidence Ledger 路径无效。');
-  const evidencePath = path.resolve(root, relative);
-  if (!isWithin(root, evidencePath) || evidencePath === root) {
-    throw new Error('Evidence Ledger 必须位于当前 Research Workspace 内。');
-  }
   let text;
   try {
+    const evidencePath = await resolveWorkspaceEntry(root, relative);
     text = await fs.readFile(evidencePath, 'utf8');
   } catch {
-    throw new Error('无法读取 Run Manifest 指向的 Evidence Ledger。');
+    throw new Error('无法读取 Run Manifest 指向且位于当前 Research Workspace 内的 Evidence Ledger。');
   }
   const parsed = parseEvidenceLedger(text);
   const evidenceBefore = Number.isInteger(manifest.evidenceBefore) && manifest.evidenceBefore >= 0
